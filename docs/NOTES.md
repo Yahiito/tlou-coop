@@ -127,3 +127,17 @@
 - Companions FAIL that type check (player-only). Forcing the companion as camera target crashed the game on the first swap (crash_sentinel). CamForceSwap now 0 by default.
 - Next idea (built, untested, OFF by default with ini RenderCamShift=1): hook RenderCamera::SetupCamera RVA 0x1F0DAD4 (rc, Point* pos, Quat* rot, ... stack floats) via asm thunk; for callers inside RVA 0x11E0A40..0x11E1400 add (companion pos - player pos) to the camera position when the BACK toggle is on. Logs caller return addresses.
 - 2026-11-28: installed safe build (SHA-256 ef11d20a…): forced swap off, render shift off.
+
+## Camera per character (2026-11-28 evening)
+- Main view: `SetRenderCamera(screenIndex, RenderCamera*)` RVA 0x1F0D9E0 copies into `s_primaryRenderCamera[2]` (0x65815C0, stride 0x3D0).
+  Hooking it for screen 0 and moving the camera (pos +0x340, basis +0x310/+0x320/+0x330, then `RenderCamera::UpdateMatrices` 0x1F0B070(cam, NULL))
+  puts the view behind Ellie. WORKS (SELECT on pad 2). Right stick of pad 2 adds a yaw.
+- The earlier SetupCamera hook only touched shadow / aim-assist cameras (no visible effect).
+- Hidden 2-screen support in the engine: `kMaxCameraManagers = 2` (CameraManager::GetGlobal, handles at 0x4729AA8),
+  player handles per screen at 0x5ECAA80 (+16 per screen), screen views at 0x3BD76D0 (stride 0x420, camera at +0x40).
+  Screen 1 camera manager EXISTS at runtime; screen 1 player handle is empty.
+- Render settings struct 0x38DA770: +0 view mode (1 normal), +4 override, +8 configured (update fn 0x41D5B0).
+  Mode 2 = "split screen mode" (renders half width, shown stretched); +0xE0 = half-res flag; +0x270 (0x38DA9E0) "Hack separate split screen mode camera".
+  In mode 2/3 the frame setup calls SetRenderCamera(1, screen-1 camera) — next: feed Ellie's camera there and find the compositing.
+- Crash found: hk_CamTarget read the companion through a stale pointer during a checkpoint load → removed (only with CamForceSwap) and
+  positions are now checked (finite, fresh < 250 ms) before moving the camera.

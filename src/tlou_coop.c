@@ -90,6 +90,7 @@ typedef void *(*CamTarget_t)(void *cam, char fallback);
 static CamTarget_t cam_target_tramp;
 static volatile float g_buddyPos[4], g_playerPos[4];
 static volatile LONG g_posValid;
+static volatile LONGLONG g_posStamp;      // QPC time of the last good position update
 void *g_rcTramp;                         // used by the asm thunk
 static volatile LONG rc_calls, rc_shifted;
 static uintptr_t rc_callers[16]; static volatile LONG rc_callerCount[16];
@@ -109,7 +110,7 @@ static int obj_has_typebit(void *obj, uint32_t bit) {
 static void *hk_CamTarget(void *cam, char fallback) {
     InterlockedIncrement(&cam_target_calls);
     void *t = cam_target_tramp(cam, fallback);
-    if (g_camOnBuddy) {
+    if (g_camOnBuddy && g_camForce) {   // only the old (crashing) target swap needs this; off by default
         void *b = g_lastBuddy;
         uint32_t bit = *(uint32_t *)(g_base + RVA_CAM_TARGET_TYPEBIT);
         if (b && (g_camForce || obj_has_typebit(b, bit))) { InterlockedIncrement(&cam_target_swaps); return b; }
@@ -246,6 +247,7 @@ static void hk_NpcUpdate(void *npc) {
                     coop_log("player 2 now controls: %s", g_buddy);
                 }
                 g_lastBuddy = found;
+                if (!found) g_posValid = 0;
             }
         }
         void *buddy = g_lastBuddy;
@@ -255,8 +257,12 @@ static void hk_NpcUpdate(void *npc) {
             const float *bp = (const float *)((uint8_t *)npc + 0x1B0);
             if (pl) {
                 const float *pp = (const float *)((uint8_t *)pl + 0x1B0);
-                for (int i = 0; i < 3; i++) { g_buddyPos[i] = bp[i]; g_playerPos[i] = pp[i]; }
-                g_posValid = 1;
+                int ok = 1;
+                for (int i = 0; i < 3; i++) if (!isfinite(bp[i]) || !isfinite(pp[i]) || fabsf(bp[i]) > 20000.f || fabsf(pp[i]) > 20000.f) ok = 0;
+                if (ok) {
+                    for (int i = 0; i < 3; i++) { g_buddyPos[i] = bp[i]; g_playerPos[i] = pp[i]; }
+                    LARGE_INTEGER t2; QueryPerformanceCounter(&t2); g_posStamp = t2.QuadPart; g_posValid = 1;
+                } else g_posValid = 0;
             }
             InterlockedIncrement(&update_buddy); suppress_buddy_ai(npc); drive_buddy(npc); buddy_actions(npc); }
     }
@@ -329,21 +335,37 @@ static SetRC_t setrc_tramp;
 static __attribute__((aligned(64))) uint8_t g_rcCopy[0x400];
 static volatile LONG setrc_calls, setrc_moved;
 static void rot_y(float *v, float c, float s) { float x = v[0], z = v[2]; v[0] = x * c + z * s; v[2] = -x * s + z * c; }
+static __attribute__((aligned(64))) uint8_t g_rcMain[0x400], g_rcCopy1[0x400];
+static volatile LONG g_haveMain, g_splitCam, setrc_idx1;
+// build the companion's view from Joel's camera: same offset from the character, plus the player-2 yaw
+static void make_buddy_cam(const void *src, uint8_t *dst) {
+    memcpy(dst, src, 0x3d0);
+    float c = cosf(g_camYaw), sn = sinf(g_camYaw);
+    float *pos = (float *)(dst + 0x340);
+    float d[3] = { pos[0] - g_playerPos[0], pos[1] - g_playerPos[1], pos[2] - g_playerPos[2] };
+    rot_y(d, c, sn);
+    pos[0] = g_buddyPos[0] + d[0]; pos[1] = g_buddyPos[1] + d[1]; pos[2] = g_buddyPos[2] + d[2];
+    rot_y((float *)(dst + 0x310), c, sn);
+    rot_y((float *)(dst + 0x320), c, sn);
+    rot_y((float *)(dst + 0x330), c, sn);
+    ((void (*)(void *, void *))(g_base + RVA_RENDERCAM_UPDATE))(dst, NULL);
+}
+static int pos_fresh(void) {
+    if (!g_posValid) return 0;
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    return (t.QuadPart - g_posStamp) < g_qpf.QuadPart / 4;   // updated in the last 250 ms
+}
 static uint64_t hk_SetRenderCamera(unsigned idx, void *cam) {
     InterlockedIncrement(&setrc_calls);
-    if (idx == 0 && cam && g_camOnBuddy && g_posValid && !g_camForce) {
-        memcpy(g_rcCopy, cam, 0x3d0);
-        float c = cosf(g_camYaw), sn = sinf(g_camYaw);
-        float *pos = (float *)(g_rcCopy + 0x340);
-        float d[3] = { pos[0] - g_playerPos[0], pos[1] - g_playerPos[1], pos[2] - g_playerPos[2] };
-        rot_y(d, c, sn);
-        pos[0] = g_buddyPos[0] + d[0]; pos[1] = g_buddyPos[1] + d[1]; pos[2] = g_buddyPos[2] + d[2];
-        rot_y((float *)(g_rcCopy + 0x310), c, sn);
-        rot_y((float *)(g_rcCopy + 0x320), c, sn);
-        rot_y((float *)(g_rcCopy + 0x330), c, sn);
-        ((void (*)(void *, void *))(g_base + RVA_RENDERCAM_UPDATE))(g_rcCopy, NULL);
+    if (idx == 0 && cam) { memcpy(g_rcMain, cam, 0x3d0); g_haveMain = 1; }
+    if (idx == 1) InterlockedIncrement(&setrc_idx1);
+    if (idx == 0 && cam && g_camOnBuddy && pos_fresh() && !g_camForce) {
+        make_buddy_cam(cam, g_rcCopy);
         InterlockedIncrement(&setrc_moved);
         cam = g_rcCopy;
+    } else if (idx == 1 && g_splitCam && g_haveMain && pos_fresh()) {
+        make_buddy_cam(g_rcMain, g_rcCopy1);     // screen 1 = the companion
+        cam = g_rcCopy1;
     }
     return setrc_tramp(idx, cam);
 }
@@ -439,7 +461,7 @@ static void quat_rotate(const float *q, const float *v, float *out) {
 }
 
 static void *volatile g_lastCam;
-static void dump_floats(const char *tag, const void *p, int from, int count) {
+__attribute__((unused)) static void dump_floats(const char *tag, const void *p, int from, int count) {
     if (!p) return;
     char buf[1024]; int n = 0;
     for (int i = 0; i < count && n < 1000; i++) {
@@ -646,11 +668,11 @@ static DWORD WINAPI report_thread(LPVOID p) {
         for (unsigned i = 0; i < N_SKILLS; i++) n += snprintf(per + n, sizeof per - n, " %s=%ld/%ld", SKILL_NAMES[i], eval_by_skill[i], buddy_by_skill[i]);
         coop_log("skills (evals/buddy):%s | buddy %s=%p | Npc::Update calls=%ld buddy=%ld | cam target calls=%ld swaps=%ld camOnBuddy=%ld",
                  per, g_buddy, buddy, update_calls, update_buddy, cam_target_calls, cam_target_swaps, g_camOnBuddy);
-        if (buddy) dump_floats("buddy", buddy, 0x170, 24);
+        // (buddy memory is not read from this thread: the pointer can be stale during a load)
         {
             char rcs[512]; int q = 0; rcs[0] = 0;
             for (int i = 0; i < 16 && rc_callers[i]; i++) q += snprintf(rcs + q, sizeof rcs - q, " %llx:%ld", (unsigned long long)rc_callers[i], rc_callerCount[i]);
-            coop_log("render cam: setrc calls=%ld moved=%ld yaw=%.2f | calls=%ld shifted=%ld view mode=%d callers:%s", setrc_calls, setrc_moved, g_camYaw, rc_calls, rc_shifted, *(volatile int *)(g_base + RVA_RENDER_VIEW_MODE), rcs);
+            coop_log("render cam: setrc calls=%ld idx1=%ld split=%ld moved=%ld yaw=%.2f | calls=%ld shifted=%ld view mode=%d callers:%s", setrc_calls, setrc_idx1, g_splitCam, setrc_moved, g_camYaw, rc_calls, rc_shifted, *(volatile int *)(g_base + RVA_RENDER_VIEW_MODE), rcs);
         }
         if (xi_direct) for (DWORD u = 0; u < 4; u++) {
             XSTATE st; DWORD r = xi_direct(u, &st);
@@ -687,6 +709,7 @@ static DWORD WINAPI cmd_thread(LPVOID p) {
             } else coop_log("poke refused");
             fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
         }
+        if (!strcmp(word, "SPLIT")) { g_splitCam = lx; coop_log("split camera -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "DUMP")) { g_dumpReq = 1; fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "SCREEN")) {   // experiment: engine view mode (render settings +0), 1 = normal
             volatile int *m = (volatile int *)(g_base + RVA_RENDER_VIEW_MODE);
