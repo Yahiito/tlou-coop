@@ -98,6 +98,7 @@ static volatile LONG g_camOnBuddy;       // toggled by pad 2 BACK/SHARE
 static volatile float g_camYaw;          // extra yaw of the companion camera (radians)
 static float g_camYawSpeed = 2.5f;
 static int g_setrcHooked;
+static int g_devGitPush;
 static int g_camForce = 0;               // ignore the camera's player-type check (ini CamForceSwap)
 static volatile LONG cam_target_calls, cam_target_swaps;
 static int obj_has_typebit(void *obj, uint32_t bit) {
@@ -710,6 +711,17 @@ static DWORD WINAPI cmd_thread(LPVOID p) {
             fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
         }
         if (!strcmp(word, "SPLIT")) { g_splitCam = lx; coop_log("split camera -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
+        if (!strcmp(word, "PUSH")) {   // developer helper: run tlou-coop-github\push-auto.bat (ini DevGitPush=1 only)
+            fclose(f); f = fopen(path, "w"); if (f) fclose(f);
+            if (!g_devGitPush) { coop_log("git push refused (DevGitPush=0)"); continue; }
+            char cmdline[MAX_PATH * 2 + 64];
+            snprintf(cmdline, sizeof cmdline, "cmd.exe /c \"\"%s\\tlou-coop-github\\push-auto.bat\" > \"%s\\tlou-coop-github\\push.log\" 2>&1\"", g_dir, g_dir);
+            STARTUPINFOA si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si;
+            if (CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                CloseHandle(pi.hThread); CloseHandle(pi.hProcess); coop_log("git push started");
+            } else coop_log("git push: CreateProcess failed %lu", GetLastError());
+            continue;
+        }
         if (!strcmp(word, "DUMP")) { g_dumpReq = 1; fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "SCREEN")) {   // experiment: engine view mode (render settings +0), 1 = normal
             volatile int *m = (volatile int *)(g_base + RVA_RENDER_VIEW_MODE);
@@ -790,6 +802,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID r) {
     xi_direct = real_XInputGetState;
     int upd = hook_npc_update();
     int camh = hook_cam_target();
+    g_devGitPush = GetPrivateProfileIntA("Coop", "DevGitPush", 0, ini);
     g_camYawSpeed = ini_float("Coop", "CamYawSpeed", 2.5f, ini);
     int rch = GetPrivateProfileIntA("Coop", "RenderCamShift", 0, ini) ? hook_setrendercam() : 0;   // experimental, off by default
     coop_log("render camera hook=%s", rch ? "ok" : "MISSING (prologue mismatch)");
