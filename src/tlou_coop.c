@@ -1,0 +1,790 @@
+// tlou-coop v2 for The Last of Us Part I (PC, Steam build "t1xfinal-pc-1.1.5", tlou-i.exe PE timestamp 0x685BEBE1)
+// Loaded by Declan7's mod loader as <game>\tlou-coop.asi.
+//
+// 1. Hides XInput pad 2 (user index 1) from the game, so only pad 1 drives Joel.
+// 2. Every AI frame, if pad 2's left stick is pushed, asks the game to move the
+//    companion NPC (default "ellie") in that direction, using the game's own
+//    script command npc-move-in-direction.
+// All addresses below were found by static analysis of that exact build; the plugin
+// refuses to patch anything if the exe is a different build.
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#include <ctype.h>
+
+#define EXPECTED_TIMESTAMP 0x685BEBE1u
+
+// RVAs in tlou-i.exe 1.1.5
+// AI skill vtables (all derive from the same Skill base); slot 12 = Eval(skill, Npc*)
+// vtable slot RVAs verified to hold <Name>Skill::Eval (via the function-name strings inside each Eval):
+// HeelFollow, Explore, Melee, Mourn, Script, StickDrive. Expected Eval RVAs are checked before patching.
+static const uint32_t SKILL_SLOTS[]  = { 0x2D215D8, 0x2D20988, 0x30D7E50, 0x30D7F18, 0x30DB648, 0x30DDEE0 };
+static const uint32_t SKILL_EVALS[]  = { 0x15FD4F8, 0x15E9808, 0x1624B3C, 0x162714C, 0x16338A0, 0x164D6FC };
+static const char *SKILL_NAMES[]     = { "HeelFollow", "Explore", "Melee", "Mourn", "Script", "StickDrive" };
+#define N_SKILLS (sizeof SKILL_SLOTS / sizeof SKILL_SLOTS[0])
+#define EVAL_SLOT 12
+#define RVA_NATIVE_MOVE_IN_DIR     0x1539228  // native npc-move-in-direction
+#define RVA_NATIVE_NPC_STOP        0x1543C94  // native npc-stop (npc)
+#define RVA_NATIVE_NPC_MOVE_TO     0x1539AB0  // native npc-move-to (npc, BoundFrame*, int speed, ...) -> path-following, uses climb/jump action packs
+#define RVA_NATIVE_MOVE_TO         0x1539AB0  // native npc-move-to (npc, BoundFrame*, int motion, int, symbol, bool, bool, symbol)
+#define RVA_NATIVE_BUDDY_THROW_AT  0x1529D40  // native npc-buddy-request-throw-at-point (npc, point*, item symbol, float 10..30, bool)
+#define RVA_NPC_UPDATE             0x1413CB4  // void Npc::Update(Npc *this): runs every frame for every NPC
+#define RVA_RENDERCAM_SETUP        0x1F0DAD4  // RenderCamera::SetupCamera(rc, const Point *pos, const Quat *rot, ..., stack floats)
+#define RVA_RENDER_VIEW_MODE       0x38DA770  // render settings: view mode int (1 normal; 2-5 use the 2nd screen camera)
+#define RVA_RENDER_MAIN_FN_LO      0x11E0A40  // function that sets up the main view's render cameras
+#define RVA_RENDER_MAIN_FN_HI      0x11E1400
+static const uint8_t RENDERCAM_PROLOGUE[15] = { 0x48,0x8b,0xc4, 0x48,0x89,0x58,0x08, 0x48,0x89,0x68,0x10, 0x48,0x89,0x70,0x18 };
+#define RVA_CAM_GET_TARGET         0x16B0AEC  // Character* CameraControl::GetTarget(cam, bool fallbackToPlayer): handle at cam+0x1A8
+#define RVA_CAM_TARGET_TYPEBIT     0x362F218  // u32 type-bit index the camera requires on its target
+#define RVA_SET_RENDER_CAMERA 0x1F0D9E0  // SetRenderCamera(screenIndex, RenderCamera*)
+#define RVA_RENDERCAM_UPDATE  0x1F0B070  // RenderCamera::UpdateMatrices(cam, Point* origin or NULL)
+static const uint8_t SETRC_PROLOGUE[15] = { 0x48,0x89,0x5c,0x24,0x08, 0x48,0x89,0x6c,0x24,0x10, 0x48,0x89,0x74,0x24,0x18 };
+static const uint8_t CAM_TARGET_PROLOGUE[15] = { 0x40,0x53, 0x48,0x83,0xec,0x20, 0x8a,0xda, 0x48,0x81,0xc1,0xa8,0x01,0x00,0x00 };
+static const uint8_t NPC_UPDATE_PROLOGUE[14] = { 0x48,0x8b,0xc4, 0x48,0x89,0x58,0x10, 0x48,0x89,0x70,0x18, 0x57, 0x41,0x54 };
+#define RVA_NPC_LOOKUP             0x13C1828  // Npc* lookup(mgr, StringId64)
+#define RVA_NPC_LOOKUP_MGR         0x6433180  // global pointer passed to lookup
+#define RVA_CAMERA_MGR             0x6433100  // camera manager; vtbl[0xD8/8]() -> current camera, locator at +0x180 (pos) / +0x190 (quat xyzw)
+
+typedef struct { WORD wButtons; BYTE bLeftTrigger, bRightTrigger; SHORT sThumbLX, sThumbLY, sThumbRX, sThumbRY; } XGAMEPAD;
+typedef struct { DWORD dwPacketNumber; XGAMEPAD Gamepad; } XSTATE;
+typedef DWORD (WINAPI *XInputGetState_t)(DWORD, XSTATE *);
+typedef uint64_t (*SkillEval_t)(void *skill, void *npc, void *a3, void *a4);
+typedef uint64_t *(*Native_t)(uint64_t *ret, int argc, uint64_t *argv, void *ctx);
+typedef void *(*NpcLookup_t)(void *mgr, uint64_t sid, unsigned flags);
+
+static XInputGetState_t real_XInputGetState;
+static SkillEval_t real_Eval[N_SKILLS];
+static volatile LONG eval_by_skill[N_SKILLS], buddy_by_skill[N_SKILLS];
+static LARGE_INTEGER g_qpf, g_lastMove;
+static Native_t native_move_in_dir;
+static NpcLookup_t npc_lookup;
+static uint8_t *g_base;
+
+static char g_dir[MAX_PATH];
+static int g_hideUser = 1, g_driveUser = 1, g_enableDrive = 1, g_relative = 0;
+static char g_buddy[64] = "ellie";
+static char g_buddyList[256] = "ellie,tess,bill,henry,sam,tommy,marlene,david,riley";
+static uint64_t g_buddySid;
+static float g_deadzone = 0.25f, g_runThreshold = 0.75f;
+static float g_pathDist = 3.0f;
+static int g_cameraRelative = 1, g_localSpace = 0, g_minIntervalMs = 0, g_stopOnGrab = 1, g_stopOnRelease = 1, g_moveMode = 0, g_pathIntervalMs = 250;
+static float g_pathDistance = 4.0f;
+
+static volatile LONG xi_calls[4];
+static XSTATE pad2;            // last state of the driving pad (real, unfiltered)
+static XSTATE vpad;            // virtual pad 2 (test harness), active until vpadUntil
+static volatile LONGLONG vpadUntil;
+static volatile LONG pad2_ok;
+
+static volatile LONG eval_calls, buddy_matches, moves_sent;
+#define MAX_SEEN 32
+static void *seen_npc[MAX_SEEN];
+static int seen_count;
+
+static void *volatile g_lastBuddy;
+typedef void (*NpcUpdate_t)(void *npc);
+typedef void *(*CamTarget_t)(void *cam, char fallback);
+static CamTarget_t cam_target_tramp;
+static volatile float g_buddyPos[4], g_playerPos[4];
+static volatile LONG g_posValid;
+void *g_rcTramp;                         // used by the asm thunk
+static volatile LONG rc_calls, rc_shifted;
+static uintptr_t rc_callers[16]; static volatile LONG rc_callerCount[16];
+static volatile LONG g_camOnBuddy;       // toggled by pad 2 BACK/SHARE
+static volatile float g_camYaw;          // extra yaw of the companion camera (radians)
+static float g_camYawSpeed = 2.5f;
+static int g_setrcHooked;
+static int g_camForce = 0;               // ignore the camera's player-type check (ini CamForceSwap)
+static volatile LONG cam_target_calls, cam_target_swaps;
+static int obj_has_typebit(void *obj, uint32_t bit) {
+    if (!obj) return 0;
+    uint8_t *types = *(uint8_t **)((uint8_t *)obj + 0x50);
+    if (!types) return 0;
+    uint64_t w = *(uint64_t *)(types + 0x28 + (bit >> 6) * 8);
+    return (int)((w >> (bit & 63)) & 1);
+}
+static void *hk_CamTarget(void *cam, char fallback) {
+    InterlockedIncrement(&cam_target_calls);
+    void *t = cam_target_tramp(cam, fallback);
+    if (g_camOnBuddy) {
+        void *b = g_lastBuddy;
+        uint32_t bit = *(uint32_t *)(g_base + RVA_CAM_TARGET_TYPEBIT);
+        if (b && (g_camForce || obj_has_typebit(b, bit))) { InterlockedIncrement(&cam_target_swaps); return b; }
+    }
+    return t;
+}
+static NpcUpdate_t npc_update_tramp;
+static volatile LONG update_calls, update_buddy;
+static XInputGetState_t xi_direct;   // real XInputGetState, for our own polling
+
+static void coop_log(const char *fmt, ...);
+static void *find_buddy(void);
+static void drive_buddy(void *npc);
+
+static int g_driveAfter = 1;
+static char g_throwRT[32] = "brick", g_throwRB[32] = "bottle";
+static int camera_basis(float *fwd, float *right);
+static int pad2_get(XSTATE *out);
+static uint64_t sid64(const char *s);
+static char g_disableList[256] = "follow,explore,lead,wander,heel";
+static void *g_maskFor;          // buddy pointer the mask was built for
+static uint64_t g_disableMask;   // skill bits to clear on the buddy every frame
+
+static int name_matches_list(const char *name) {
+    char lname[96]; int i = 0;
+    for (; name[i] && i < 95; i++) lname[i] = (char)tolower((unsigned char)name[i]);
+    lname[i] = 0;
+    char list[256]; strncpy(list, g_disableList, sizeof list - 1); list[sizeof list - 1] = 0;
+    for (char *tok = strtok(list, ", "); tok; tok = strtok(NULL, ", "))
+        if (*tok && strstr(lname, tok)) return 1;
+    return 0;
+}
+
+// Build the set of the buddy's autonomous-movement skills (registry at npc+0x30F0: +8 -> array of skill
+// descriptors, name string at +0x70; npc-disable-skill accepts indices 0..0x39).
+static void build_disable_mask(void *npc) {
+    g_maskFor = npc; g_disableMask = 0;
+    void *reg = *(void **)((uint8_t *)npc + 0x30F0);
+    if (!reg) return;
+    void **arr = *(void ***)((uint8_t *)reg + 8);
+    if (!arr) return;
+    char line[2048]; int n = 0;
+    for (int i = 0; i < 0x3A && i < 64; i++) {
+        void *d = arr[i]; if (!d) continue;
+        const char *name = *(const char **)((uint8_t *)d + 0x70);
+        if (!name) continue;
+        int dis = name_matches_list(name);
+        if (dis) g_disableMask |= 1ull << i;
+        n += snprintf(line + n, sizeof line - n, " %d:%s%s", i, name, dis ? "*" : "");
+        if (n > 1900) break;
+    }
+    coop_log("buddy skills (* = disabled while coop is on):%s", line);
+}
+
+static void suppress_buddy_ai(void *npc) {
+    if (npc != g_maskFor) build_disable_mask(npc);
+    void *en = *(void **)((uint8_t *)npc + 0x3110);
+    if (en && g_disableMask) *(uint64_t *)((uint8_t *)en + 8) &= ~g_disableMask;
+}
+
+static void buddy_throw(void *npc, const char *item) {
+    float fwd[3], right[3];
+    const float *pos = (const float *)((uint8_t *)npc + 0x1B0);
+    __attribute__((aligned(16))) float target[4] = { pos[0], pos[1], pos[2], 1.0f };
+    if (camera_basis(fwd, right)) { target[0] += fwd[0] * 12.0f; target[2] += fwd[2] * 12.0f; }
+    else { target[2] += 12.0f; }
+    float dist = 20.0f; uint32_t distBits; memcpy(&distBits, &dist, 4);
+    uint64_t argv[5] = { g_buddySid, (uint64_t)(uintptr_t)target, sid64(item), distBits, 0 }, ret = 0;
+    ((Native_t)(g_base + RVA_NATIVE_BUDDY_THROW_AT))(&ret, 5, argv, NULL);
+    coop_log("throw %s at (%.1f %.1f %.1f) ret=%llu", item, target[0], target[1], target[2], ret);
+}
+
+static void buddy_actions(void *npc) {
+    static WORD prevButtons; static BYTE prevRT;
+    XSTATE P; if (!pad2_get(&P)) return;
+    WORD b = P.Gamepad.wButtons; BYTE rt = P.Gamepad.bRightTrigger;
+    if (rt > 160 && prevRT <= 160) buddy_throw(npc, g_throwRT);
+    if ((b & 0x0200) && !(prevButtons & 0x0200)) buddy_throw(npc, g_throwRB);   // RB / R1
+    if ((b & 0x0020) && !(prevButtons & 0x0020)) {                              // BACK / SHARE: camera on companion
+        g_camOnBuddy = !g_camOnBuddy;
+        uint32_t bit = *(uint32_t *)(g_base + RVA_CAM_TARGET_TYPEBIT);
+        coop_log("camera on companion: %s (companion passes camera type check: %d)", g_camOnBuddy ? "ON" : "OFF", obj_has_typebit(npc, bit));
+    }
+    if (g_camOnBuddy) {   // right stick of pad 2 turns the companion's camera
+        static LARGE_INTEGER last; LARGE_INTEGER now; QueryPerformanceCounter(&now);
+        float dt = last.QuadPart ? (float)(now.QuadPart - last.QuadPart) / (float)g_qpf.QuadPart : 0.f;
+        if (dt > 0.1f) dt = 0.1f;
+        last = now;
+        float rx = P.Gamepad.sThumbRX / 32768.0f;
+        if (fabsf(rx) > g_deadzone) g_camYaw = g_camYaw - rx * g_camYawSpeed * dt;
+    }
+    prevButtons = b; prevRT = rt;
+}
+
+static volatile LONG g_dumpReq;
+static void split_dump(void) {
+    uint8_t *b = g_base;
+    int *mode = (int *)(b + 0x38DA770);
+    coop_log("split dump: mode=%d override=%d configured=%d splitflag(+e0)=%d hackcam(+270)=%d", mode[0], mode[1], mode[2], *(int *)(b + 0x38DA850), *(uint8_t *)(b + 0x38DA9E0));
+    for (int i = 0; i < 2; i++) {
+        uint64_t *cm = (uint64_t *)(b + 0x4729AA8 + i * 16);
+        uint64_t *ph = (uint64_t *)(b + 0x5ECAA80 + i * 16);
+        void *cmo = (cm[0] && cm[1]) ? *(void **)(cm[0] + 8) : NULL;
+        typedef void *(*GetPlayer_t)(void *);
+        void *pl = ((GetPlayer_t)(b + 0x3D5F10))(ph);
+        float *sv = (float *)(b + 0x3BD7710 + i * 0x420 + 0x340);
+        coop_log("  screen %d: cammgr handle=%llx/%llx obj=%p | player handle=%llx/%llx obj=%p | view cam pos=(%.2f %.2f %.2f)",
+                 i, cm[0], cm[1], cmo, ph[0], ph[1], pl, sv[0], sv[1], sv[2]);
+    }
+}
+static void hk_NpcUpdate(void *npc) {
+    if (g_dumpReq) { g_dumpReq = 0; split_dump(); }
+    InterlockedIncrement(&update_calls);
+    if (g_driveAfter) npc_update_tramp(npc);   // let the AI decide first, then override it
+    if (g_enableDrive) {
+        // refresh the buddy pointer from the game's NPC manager twice a second (same context as the
+        // script natives we call, which do the same lookup); otherwise compare only
+        static LARGE_INTEGER lastLookup;
+        LARGE_INTEGER t; QueryPerformanceCounter(&t);
+        if ((t.QuadPart - lastLookup.QuadPart) * 1000 / g_qpf.QuadPart >= 500) {
+            lastLookup = t;
+            void *mgr = *(void **)(g_base + RVA_NPC_LOOKUP_MGR);
+            if (mgr) {
+                // first companion of the list that exists right now
+                char list[256]; strncpy(list, g_buddyList, sizeof list - 1); list[sizeof list - 1] = 0;
+                void *found = NULL; uint64_t foundSid = 0; const char *foundName = NULL;
+                for (char *tok = strtok(list, ", "); tok && !found; tok = strtok(NULL, ", ")) {
+                    uint64_t sid = sid64(tok);
+                    void *p2 = npc_lookup(mgr, sid, 0);
+                    if (p2) { found = p2; foundSid = sid; foundName = tok; }
+                }
+                if (found && foundSid != g_buddySid) {
+                    g_buddySid = foundSid; strncpy(g_buddy, foundName, sizeof g_buddy - 1);
+                    coop_log("player 2 now controls: %s", g_buddy);
+                }
+                g_lastBuddy = found;
+            }
+        }
+        void *buddy = g_lastBuddy;
+        if (buddy && buddy == npc) {
+            typedef void *(*GetPlayer_t)(void *);
+            void *pl = ((GetPlayer_t)(g_base + 0x3D5F10))(g_base + 0x5ECAA80);
+            const float *bp = (const float *)((uint8_t *)npc + 0x1B0);
+            if (pl) {
+                const float *pp = (const float *)((uint8_t *)pl + 0x1B0);
+                for (int i = 0; i < 3; i++) { g_buddyPos[i] = bp[i]; g_playerPos[i] = pp[i]; }
+                g_posValid = 1;
+            }
+            InterlockedIncrement(&update_buddy); suppress_buddy_ai(npc); drive_buddy(npc); buddy_actions(npc); }
+    }
+    if (!g_driveAfter) npc_update_tramp(npc);
+}
+
+// 14-byte absolute jump: jmp [rip+0]; dq target
+static void write_absjmp(uint8_t *at, void *target) {
+    at[0] = 0xFF; at[1] = 0x25; *(uint32_t *)(at + 2) = 0; *(uint64_t *)(at + 6) = (uint64_t)(uintptr_t)target;
+}
+
+// Called by the asm thunk with the original args; returns the position pointer SetupCamera should use.
+static __attribute__((aligned(16))) float rc_buf[16][4];
+static volatile LONG rc_bufIdx;
+const float *rc_adjust(void *rc, const float *pos, uintptr_t ret) {
+    (void)rc;
+    InterlockedIncrement(&rc_calls);
+    uintptr_t rva = ret - (uintptr_t)g_base;
+    for (int i = 0; i < 16; i++) {
+        if (rc_callers[i] == rva) { InterlockedIncrement(&rc_callerCount[i]); break; }
+        if (!rc_callers[i]) { rc_callers[i] = rva; rc_callerCount[i] = 1; break; }
+    }
+    if (!g_camOnBuddy || !g_posValid || g_camForce) return pos;
+    if (rva < RVA_RENDER_MAIN_FN_LO || rva >= RVA_RENDER_MAIN_FN_HI) return pos;
+    LONG k = InterlockedIncrement(&rc_bufIdx) & 15;
+    float *o = rc_buf[k];
+    o[0] = pos[0] + (g_buddyPos[0] - g_playerPos[0]);
+    o[1] = pos[1] + (g_buddyPos[1] - g_playerPos[1]);
+    o[2] = pos[2] + (g_buddyPos[2] - g_playerPos[2]);
+    o[3] = pos[3];
+    InterlockedIncrement(&rc_shifted);
+    return o;
+}
+extern void rc_thunk(void);
+__asm__(
+    ".globl rc_thunk\n"
+    "rc_thunk:\n"
+    "  push %rcx\n  push %rdx\n  push %r8\n  push %r9\n"
+    "  sub $0x28, %rsp\n"
+    "  mov 0x48(%rsp), %r8\n"            /* original return address */
+    "  call rc_adjust\n"
+    "  add $0x28, %rsp\n"
+    "  pop %r9\n  pop %r8\n  pop %rdx\n  pop %rcx\n"
+    "  mov %rax, %rdx\n"
+    "  jmp *g_rcTramp(%rip)\n");
+
+__attribute__((unused)) static int hook_rendercam(void) {
+    uint8_t *fn = g_base + RVA_RENDERCAM_SETUP;
+    if (memcmp(fn, RENDERCAM_PROLOGUE, 15)) return 0;
+    uint8_t *tramp = VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) return 0;
+    memcpy(tramp, fn, 15);
+    write_absjmp(tramp + 15, fn + 15);
+    g_rcTramp = tramp;
+    DWORD old;
+    VirtualProtect(fn, 15, PAGE_EXECUTE_READWRITE, &old);
+    write_absjmp(fn, (void *)rc_thunk);
+    fn[14] = 0x90;
+    VirtualProtect(fn, 15, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, 15);
+    return 1;
+}
+
+
+// --- camera on the companion: the main view's render camera (screen 0) is moved to the companion just
+// before the engine installs it, keeping the camera's offset from Joel and adding a yaw the player 2
+// controls with the right stick.
+typedef uint64_t (*SetRC_t)(unsigned idx, void *cam);
+static SetRC_t setrc_tramp;
+static __attribute__((aligned(64))) uint8_t g_rcCopy[0x400];
+static volatile LONG setrc_calls, setrc_moved;
+static void rot_y(float *v, float c, float s) { float x = v[0], z = v[2]; v[0] = x * c + z * s; v[2] = -x * s + z * c; }
+static uint64_t hk_SetRenderCamera(unsigned idx, void *cam) {
+    InterlockedIncrement(&setrc_calls);
+    if (idx == 0 && cam && g_camOnBuddy && g_posValid && !g_camForce) {
+        memcpy(g_rcCopy, cam, 0x3d0);
+        float c = cosf(g_camYaw), sn = sinf(g_camYaw);
+        float *pos = (float *)(g_rcCopy + 0x340);
+        float d[3] = { pos[0] - g_playerPos[0], pos[1] - g_playerPos[1], pos[2] - g_playerPos[2] };
+        rot_y(d, c, sn);
+        pos[0] = g_buddyPos[0] + d[0]; pos[1] = g_buddyPos[1] + d[1]; pos[2] = g_buddyPos[2] + d[2];
+        rot_y((float *)(g_rcCopy + 0x310), c, sn);
+        rot_y((float *)(g_rcCopy + 0x320), c, sn);
+        rot_y((float *)(g_rcCopy + 0x330), c, sn);
+        ((void (*)(void *, void *))(g_base + RVA_RENDERCAM_UPDATE))(g_rcCopy, NULL);
+        InterlockedIncrement(&setrc_moved);
+        cam = g_rcCopy;
+    }
+    return setrc_tramp(idx, cam);
+}
+static int hook_setrendercam(void) {
+    uint8_t *fn = g_base + RVA_SET_RENDER_CAMERA;
+    if (memcmp(fn, SETRC_PROLOGUE, 15)) return 0;
+    uint8_t *tramp = VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) return 0;
+    memcpy(tramp, fn, 15);
+    write_absjmp(tramp + 15, fn + 15);
+    setrc_tramp = (SetRC_t)tramp; g_setrcHooked = 1;
+    DWORD old;
+    VirtualProtect(fn, 15, PAGE_EXECUTE_READWRITE, &old);
+    write_absjmp(fn, (void *)hk_SetRenderCamera);
+    fn[14] = 0x90;
+    VirtualProtect(fn, 15, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, 15);
+    return 1;
+}
+
+static int hook_cam_target(void) {
+    uint8_t *fn = g_base + RVA_CAM_GET_TARGET;
+    if (memcmp(fn, CAM_TARGET_PROLOGUE, 15)) return 0;
+    uint8_t *tramp = VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) return 0;
+    memcpy(tramp, fn, 15);
+    write_absjmp(tramp + 15, fn + 15);
+    cam_target_tramp = (CamTarget_t)tramp;
+    DWORD old;
+    VirtualProtect(fn, 15, PAGE_EXECUTE_READWRITE, &old);
+    write_absjmp(fn, (void *)hk_CamTarget);
+    fn[14] = 0x90;                          // pad the 15th byte
+    VirtualProtect(fn, 15, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, 15);
+    return 1;
+}
+
+static int hook_npc_update(void) {
+    uint8_t *fn = g_base + RVA_NPC_UPDATE;
+    if (memcmp(fn, NPC_UPDATE_PROLOGUE, 14)) return 0;
+    uint8_t *tramp = VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) return 0;
+    memcpy(tramp, fn, 14);                 // relocated prologue (position independent)
+    write_absjmp(tramp + 14, fn + 14);     // back into the original
+    npc_update_tramp = (NpcUpdate_t)tramp;
+    DWORD old;
+    VirtualProtect(fn, 14, PAGE_EXECUTE_READWRITE, &old);
+    write_absjmp(fn, (void *)hk_NpcUpdate);
+    VirtualProtect(fn, 14, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, 14);
+    return 1;
+}
+
+static void coop_log(const char *fmt, ...) {
+    char path[MAX_PATH]; snprintf(path, sizeof path, "%s\\tlou-coop.log", g_dir);
+    FILE *f = fopen(path, "a"); if (!f) return;
+    SYSTEMTIME t; GetLocalTime(&t);
+    fprintf(f, "%02d:%02d:%02d.%03d [t%lu] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentThreadId());
+    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f); fclose(f);
+}
+
+static uint64_t sid64(const char *s) {  // StringId64 = FNV-1a 64
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (; *s; s++) { h ^= (uint8_t)*s; h *= 0x100000001b3ull; }
+    return h;
+}
+
+static DWORD WINAPI hk_XInputGetState(DWORD user, XSTATE *st) {
+    DWORD r = real_XInputGetState(user, st);
+    if (user < 4) InterlockedIncrement(&xi_calls[user]);
+    if ((int)user == g_driveUser) {
+        if (r == ERROR_SUCCESS) { pad2 = *st; pad2_ok = 1; } else pad2_ok = 0;
+    }
+    if ((int)user == g_hideUser) { if (st) memset(st, 0, sizeof *st); return ERROR_DEVICE_NOT_CONNECTED; }
+    return r;
+}
+
+static void *find_buddy(void) {
+    void *mgr = *(void **)(g_base + RVA_NPC_LOOKUP_MGR);
+    if (!mgr) return NULL;
+    return npc_lookup(mgr, g_buddySid, 0);
+}
+
+static void quat_rotate(const float *q, const float *v, float *out) {
+    // out = v + 2*cross(q.xyz, cross(q.xyz, v) + w*v)
+    float tx = q[1]*v[2] - q[2]*v[1] + q[3]*v[0];
+    float ty = q[2]*v[0] - q[0]*v[2] + q[3]*v[1];
+    float tz = q[0]*v[1] - q[1]*v[0] + q[3]*v[2];
+    out[0] = v[0] + 2.0f * (q[1]*tz - q[2]*ty);
+    out[1] = v[1] + 2.0f * (q[2]*tx - q[0]*tz);
+    out[2] = v[2] + 2.0f * (q[0]*ty - q[1]*tx);
+}
+
+static void *volatile g_lastCam;
+static void dump_floats(const char *tag, const void *p, int from, int count) {
+    if (!p) return;
+    char buf[1024]; int n = 0;
+    for (int i = 0; i < count && n < 1000; i++) {
+        if (i % 4 == 0) n += snprintf(buf + n, sizeof buf - n, " |+%03x", from + i * 4);
+        n += snprintf(buf + n, sizeof buf - n, " %.3f", ((const float *)((const uint8_t *)p + from))[i]);
+    }
+    coop_log("%s %p:%s", tag, p, buf);
+}
+// Camera direction, as computed by the script command camera-get-dir-through-reticle:
+//   player = GetPlayer(&g_playerHandle); v = DirThroughReticle(*(player+0x3380), &out)
+#define RVA_GET_PLAYER        0x3D5F10
+#define RVA_PLAYER_HANDLE     0x5ECAA80
+#define RVA_DIR_THRU_RETICLE  0x19A31E4
+static int camera_basis(float *fwd, float *right) {
+    typedef void *(*GetPlayer_t)(void *);
+    typedef float *(*Dir_t)(void *, float *);
+    void *player = ((GetPlayer_t)(g_base + RVA_GET_PLAYER))(g_base + RVA_PLAYER_HANDLE);
+    if (!player) return 0;
+    void *aim = *(void **)((uint8_t *)player + 0x3380);
+    if (!aim) return 0;
+    __attribute__((aligned(16))) float out[4] = {0};
+    float *v = ((Dir_t)(g_base + RVA_DIR_THRU_RETICLE))(aim, out);
+    if (!v) return 0;
+    fwd[0] = v[0]; fwd[1] = 0; fwd[2] = v[2];
+    float lf = sqrtf(fwd[0]*fwd[0] + fwd[2]*fwd[2]);
+    if (lf < 1e-3f) return 0;
+    fwd[0] /= lf; fwd[2] /= lf;
+    if (g_camOnBuddy && g_setrcHooked) rot_y(fwd, cosf(g_camYaw), sinf(g_camYaw));
+    g_lastCam = player;
+    right[0] = -fwd[2]; right[1] = 0; right[2] = fwd[0];   // y-up; sign checked at runtime (FlipX)
+    return 1;
+}
+
+static int pad2_get(XSTATE *out) {
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    if (now.QuadPart < vpadUntil) { *out = vpad; return 1; }
+    if (!pad2_ok) return 0;
+    *out = pad2; return 1;
+}
+
+static void drive_buddy(void *npc) {
+    XSTATE P; if (!pad2_get(&P)) return;
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    if ((now.QuadPart - g_lastMove.QuadPart) * 1000 / g_qpf.QuadPart < g_minIntervalMs) return;
+    g_lastMove = now;
+    float x = P.Gamepad.sThumbLX / 32767.0f, y = P.Gamepad.sThumbLY / 32767.0f;
+    float m = sqrtf(x * x + y * y);
+    static int wasActive;
+    if (m < g_deadzone) {
+        if (wasActive && g_stopOnRelease) {
+            // stick released: stop her where she is (move-in-direction keeps going otherwise)
+            uint64_t sargv[1] = { g_buddySid }, sret = 0;
+            ((Native_t)(g_base + RVA_NATIVE_NPC_STOP))(&sret, 1, sargv, NULL);
+            coop_log("npc-stop sent (stick released) ret=%llu", sret);
+        }
+        wasActive = 0;
+        return;
+    }
+    if (!wasActive && g_stopOnGrab) {
+        // first frame the stick leaves its rest position: cancel whatever move her AI is doing
+        uint64_t sargv[1] = { g_buddySid }, sret = 0;
+        ((Native_t)(g_base + RVA_NATIVE_NPC_STOP))(&sret, 1, sargv, NULL);
+        coop_log("npc-stop sent (stick grabbed) ret=%llu", sret);
+    }
+    wasActive = 1;
+    if (m > 1.0f) { x /= m; y /= m; m = 1.0f; }
+    if (g_relative) x = -x;                       // FlipX in ini
+    __attribute__((aligned(16))) float dir[4] = { x * 3.0f, 0.0f, y * 3.0f, 0.0f };
+    float fwd[3], right[3];
+    int cam = g_cameraRelative && camera_basis(fwd, right);
+    if (cam) {
+        dir[0] = (right[0] * x + fwd[0] * y) * 3.0f;
+        dir[2] = (right[2] * x + fwd[2] * y) * 3.0f;
+    }
+    if (g_localSpace) {
+        // npc-move-in-direction rotates its vector by the NPC's own orientation (quat at npc+0x1A0),
+        // so convert the wanted world direction into Ellie's local frame (rotate by the conjugate).
+        const float *q = (const float *)((uint8_t *)npc + 0x1C0);
+        float qc[4] = { -q[0], -q[1], -q[2], q[3] };
+        float w[3] = { dir[0], 0.0f, dir[2] }, l[3];
+        quat_rotate(qc, w, l);
+        dir[0] = l[0]; dir[1] = 0.0f; dir[2] = l[2];
+    }
+    if (g_moveMode == 1 || (P.Gamepad.wButtons & 0x0100)) {   // path mode: ini MoveMode=1 or hold LB (L1)
+        // path mode: walk to a point ahead with the game's path-finding (climbs / jumps via traversal action packs)
+        static LARGE_INTEGER lastPath;
+        if ((now.QuadPart - lastPath.QuadPart) * 1000 / g_qpf.QuadPart < g_pathIntervalMs) return;
+        lastPath = now;
+        __attribute__((aligned(16))) uint8_t bf[0x60];
+        memcpy(bf, (uint8_t *)npc + 0x180, sizeof bf);          // the NPC's own BoundFrame
+        float *ppos = (float *)(bf + 0x30);                     // parent locator position (world)
+        float len = sqrtf(dir[0]*dir[0] + dir[2]*dir[2]);
+        if (len < 1e-3f) return;
+        ppos[0] += dir[0] / len * g_pathDistance;
+        ppos[2] += dir[2] / len * g_pathDistance;
+        uint64_t margv[8] = { g_buddySid, (uint64_t)(uintptr_t)bf, (uint64_t)(m >= g_runThreshold ? 1 : 0), 0, 0, 0, 0, 0 }, mret = 0;
+        ((Native_t)(g_base + RVA_NATIVE_MOVE_TO))(&mret, 8, margv, NULL);
+        LONG n = InterlockedIncrement(&moves_sent);
+        if (n <= 5 || n % 40 == 0) coop_log("move-to #%ld target=(%.1f %.1f %.1f) ret=%llu", n, ppos[0], ppos[1], ppos[2], mret);
+        return;
+    }
+    if (P.Gamepad.wButtons & 0x1000) {            // A / Cross held: path mode (climb, jump, vault)
+        static LARGE_INTEGER lastPath;
+        if ((now.QuadPart - lastPath.QuadPart) * 1000 / g_qpf.QuadPart < 250) return;
+        lastPath = now;
+        // BoundFrame: copy the companion's own (magic 0x7fcccccc x2, binding, local loc, parent loc at +0x30)
+        // and put the destination in the parent position.
+        static __attribute__((aligned(16))) uint8_t bf[0x50];
+        memcpy(bf, (uint8_t *)npc + 0x180, sizeof bf);
+        if (*(uint32_t *)bf != 0x7fccccccu) { coop_log("path mode: unexpected BoundFrame layout, skipped"); return; }
+        float *tp = (float *)(bf + 0x30);
+        float len = sqrtf(dir[0]*dir[0] + dir[2]*dir[2]); if (len < 1e-3f) return;
+        tp[0] += dir[0] / len * g_pathDist; tp[2] += dir[2] / len * g_pathDist;
+        uint64_t pargv[3] = { g_buddySid, (uint64_t)(uintptr_t)bf, (uint64_t)(m >= g_runThreshold ? 1 : 0) }, pret = 0;
+        ((Native_t)(g_base + RVA_NATIVE_NPC_MOVE_TO))(&pret, 3, pargv, NULL);
+        static int nlog; if (nlog++ < 10) coop_log("move-to (path mode) target=(%.1f %.1f %.1f) ret=%llu", tp[0], tp[1], tp[2], pret);
+        return;
+    }
+    uint64_t argv[6];
+    argv[0] = g_buddySid;
+    argv[1] = (uint64_t)(uintptr_t)dir;
+    argv[2] = m >= g_runThreshold ? 1 : 0;        // int32 speed: 0 walk?, 1 run
+    argv[3] = 0; argv[4] = 0; argv[5] = 0;
+    uint64_t ret = 0;
+    native_move_in_dir(&ret, 6, argv, NULL);
+    LONG n = InterlockedIncrement(&moves_sent);
+    if (n <= 5 || n % 300 == 0)
+        coop_log("move-in-direction #%ld stick=(%.2f,%.2f) cam=%d fwd=(%.2f,%.2f) local=%d dir=(%.2f, %.2f) speed=%llu ret=%llu q=(%.2f %.2f %.2f %.2f)",
+                 n, x, y, cam, cam ? fwd[0] : 0.f, cam ? fwd[2] : 0.f, g_localSpace, dir[0], dir[2], argv[2], ret,
+                 ((float *)((uint8_t *)npc + 0x1C0))[0], ((float *)((uint8_t *)npc + 0x1C0))[1],
+                 ((float *)((uint8_t *)npc + 0x1C0))[2], ((float *)((uint8_t *)npc + 0x1C0))[3]);
+}
+
+static uint64_t hk_Eval(void *skill, void *npc, void *a3, void *a4);
+static int skill_index(void *skill) {
+    // The patched slot lies inside the object's own vtable: pick the skill whose slot is closest after the vtable start.
+    uint8_t *vt = *(uint8_t **)skill;
+    int best = -1; intptr_t bestOff = 0x400;
+    for (unsigned i = 0; i < N_SKILLS; i++) {
+        intptr_t off = (g_base + SKILL_SLOTS[i]) - vt;
+        if (off >= 0 && off < bestOff && (off & 7) == 0 && *(void **)(vt + off) == (void *)hk_Eval) { best = (int)i; bestOff = off; }
+    }
+    return best;
+}
+
+static uint64_t hk_Eval(void *skill, void *npc, void *a3, void *a4) {
+    int k = skill_index(skill);
+    InterlockedIncrement(&eval_calls);
+    if (k >= 0) InterlockedIncrement(&eval_by_skill[k]);
+    int known = 0;
+    for (int i = 0; i < seen_count; i++) if (seen_npc[i] == npc) { known = 1; break; }
+    if (!known && seen_count < MAX_SEEN) { seen_npc[seen_count++] = npc; coop_log("skill %d Eval sees npc %p", k, npc); }
+    if (g_enableDrive) {
+        void *buddy = find_buddy();
+        g_lastBuddy = buddy;
+        if (buddy && buddy == npc) {
+            InterlockedIncrement(&buddy_matches);
+            if (k >= 0) InterlockedIncrement(&buddy_by_skill[k]);
+            (void)g_lastMove;
+        }
+    }
+    if (k < 0) { coop_log("FATAL: Eval hook reached from unknown vtable %p", *(void **)skill); return 0; }
+    return real_Eval[k](skill, npc, a3, a4);
+}
+
+static void *patch_iat(HMODULE mod, const char *dll, const char *fn, WORD ord, void *hook) {
+    BYTE *base = (BYTE *)mod;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    IMAGE_DATA_DIRECTORY d = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    for (IMAGE_IMPORT_DESCRIPTOR *imp = (IMAGE_IMPORT_DESCRIPTOR *)(base + d.VirtualAddress); imp->Name; imp++) {
+        if (_stricmp((char *)(base + imp->Name), dll)) continue;
+        IMAGE_THUNK_DATA *orig = (IMAGE_THUNK_DATA *)(base + imp->OriginalFirstThunk);
+        IMAGE_THUNK_DATA *thunk = (IMAGE_THUNK_DATA *)(base + imp->FirstThunk);
+        for (; orig->u1.AddressOfData; orig++, thunk++) {
+            int match;
+            if (IMAGE_SNAP_BY_ORDINAL(orig->u1.Ordinal)) match = fn == NULL && IMAGE_ORDINAL(orig->u1.Ordinal) == ord;
+            else match = fn && !strcmp((char *)((IMAGE_IMPORT_BY_NAME *)(base + orig->u1.AddressOfData))->Name, fn);
+            if (!match) continue;
+            DWORD old; void *prev = (void *)thunk->u1.Function;
+            VirtualProtect(&thunk->u1.Function, sizeof(void *), PAGE_READWRITE, &old);
+            thunk->u1.Function = (ULONG_PTR)hook;
+            VirtualProtect(&thunk->u1.Function, sizeof(void *), old, &old);
+            return prev;
+        }
+    }
+    return NULL;
+}
+
+static void *patch_ptr(void **slot, void *hook) {
+    DWORD old; void *prev = *slot;
+    VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old);
+    *slot = hook;
+    VirtualProtect(slot, sizeof(void *), old, &old);
+    return prev;
+}
+
+static DWORD WINAPI report_thread(LPVOID p) {
+    (void)p;
+    for (;;) {
+        Sleep(3000);
+        void *mgr = *(void **)(g_base + RVA_NPC_LOOKUP_MGR);
+        void *buddy = g_lastBuddy;  // only looked up on the game thread
+        char per[256]; int n = 0;
+        for (unsigned i = 0; i < N_SKILLS; i++) n += snprintf(per + n, sizeof per - n, " %s=%ld/%ld", SKILL_NAMES[i], eval_by_skill[i], buddy_by_skill[i]);
+        coop_log("skills (evals/buddy):%s | buddy %s=%p | Npc::Update calls=%ld buddy=%ld | cam target calls=%ld swaps=%ld camOnBuddy=%ld",
+                 per, g_buddy, buddy, update_calls, update_buddy, cam_target_calls, cam_target_swaps, g_camOnBuddy);
+        if (buddy) dump_floats("buddy", buddy, 0x170, 24);
+        {
+            char rcs[512]; int q = 0; rcs[0] = 0;
+            for (int i = 0; i < 16 && rc_callers[i]; i++) q += snprintf(rcs + q, sizeof rcs - q, " %llx:%ld", (unsigned long long)rc_callers[i], rc_callerCount[i]);
+            coop_log("render cam: setrc calls=%ld moved=%ld yaw=%.2f | calls=%ld shifted=%ld view mode=%d callers:%s", setrc_calls, setrc_moved, g_camYaw, rc_calls, rc_shifted, *(volatile int *)(g_base + RVA_RENDER_VIEW_MODE), rcs);
+        }
+        if (xi_direct) for (DWORD u = 0; u < 4; u++) {
+            XSTATE st; DWORD r = xi_direct(u, &st);
+            if (r == ERROR_SUCCESS) coop_log("  direct pad %lu: pkt=%lu buttons=%04x LX=%d LY=%d RX=%d RY=%d", u, st.dwPacketNumber,
+                                             st.Gamepad.wButtons, st.Gamepad.sThumbLX, st.Gamepad.sThumbLY, st.Gamepad.sThumbRX, st.Gamepad.sThumbRY);
+        }
+        coop_log("status: pad2 %s LX=%d LY=%d | xinput calls u0=%ld u1=%ld | Eval calls=%ld npcs=%d buddy-matches=%ld moves=%ld | lookup mgr=%p",
+                 pad2_ok ? "connected" : "absent", pad2.Gamepad.sThumbLX, pad2.Gamepad.sThumbLY, xi_calls[0], xi_calls[1],
+                 eval_calls, seen_count, buddy_matches, moves_sent, mgr);
+    }
+    return 0;
+}
+
+// Test harness: <game>\tlou-coop-cmd.txt = "LX LY BUTTONS RT MS" (ints). Applies a virtual pad 2 for MS ms, then the file is emptied.
+static DWORD WINAPI cmd_thread(LPVOID p) {
+    (void)p;
+    char path[MAX_PATH]; snprintf(path, sizeof path, "%s\\tlou-coop-cmd.txt", g_dir);
+    for (;;) {
+        Sleep(100);
+        FILE *f = fopen(path, "r"); if (!f) continue;
+        int lx = 0, ly = 0, btn = 0, rt = 0, ms = 0;
+        char word[16] = {0};
+        long pos0 = ftell(f);
+        if (fscanf(f, "%15s %d", word, &lx) == 2 && !strcmp(word, "MODE")) {
+            g_moveMode = lx; coop_log("move mode -> %d", g_moveMode);
+            fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
+        }
+        if (!strcmp(word, "POKE8") || !strcmp(word, "POKE32")) {   // POKEx <hex rva> <value>, render settings only
+            fseek(f, pos0, SEEK_SET);
+            char w2[16]; unsigned rva = 0; int val = 0;
+            if (fscanf(f, "%15s %x %d", w2, &rva, &val) == 3 && rva >= 0x38DA770 && rva < 0x38DB000) {
+                if (word[4] == '8') *(volatile uint8_t *)(g_base + rva) = (uint8_t)val; else *(volatile int *)(g_base + rva) = val;
+                coop_log("poke %s %x = %d", word, rva, val);
+            } else coop_log("poke refused");
+            fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
+        }
+        if (!strcmp(word, "DUMP")) { g_dumpReq = 1; fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
+        if (!strcmp(word, "SCREEN")) {   // experiment: engine view mode (render settings +0), 1 = normal
+            volatile int *m = (volatile int *)(g_base + RVA_RENDER_VIEW_MODE);
+            int old = m[0];
+            if (lx >= 0 && lx <= 6) m[1] = lx;   // +4 = override (0 = use the configured mode at +8)
+            Sleep(500);
+            coop_log("view mode override %d: mode %d -> %d (configured %d)", m[1], old, m[0], m[2]);
+            fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
+        }
+        fseek(f, pos0, SEEK_SET);
+        int n = fscanf(f, "%d %d %d %d %d", &lx, &ly, &btn, &rt, &ms);
+        fclose(f);
+        if (n == 5 && ms > 0) {
+            XSTATE v; memset(&v, 0, sizeof v);
+            v.Gamepad.sThumbLX = (SHORT)lx; v.Gamepad.sThumbLY = (SHORT)ly; v.Gamepad.wButtons = (WORD)btn; v.Gamepad.bRightTrigger = (BYTE)rt;
+            vpad = v;
+            LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            vpadUntil = now.QuadPart + (LONGLONG)ms * g_qpf.QuadPart / 1000;
+            coop_log("virtual pad2: LX=%d LY=%d buttons=%04x RT=%d for %d ms", lx, ly, btn, rt, ms);
+        }
+        f = fopen(path, "w"); if (f) fclose(f);   // consume
+    }
+    return 0;
+}
+
+static float ini_float(const char *sec, const char *key, float def, const char *ini) {
+    char buf[32]; GetPrivateProfileStringA(sec, key, "", buf, sizeof buf, ini);
+    return buf[0] ? (float)atof(buf) : def;
+}
+
+BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID r) {
+    (void)r;
+    if (reason != DLL_PROCESS_ATTACH) return TRUE;
+    DisableThreadLibraryCalls(self);
+    GetModuleFileNameA(NULL, g_dir, MAX_PATH);
+    char exe[MAX_PATH]; strcpy(exe, g_dir);
+    char *s = strrchr(g_dir, '\\'); if (s) *s = 0;
+    const char *exename = s ? s + 1 : exe;
+    if (_stricmp(exename, "tlou-i.exe")) return TRUE;   // launcher.exe also loads us: do nothing there
+
+    char ini[MAX_PATH]; snprintf(ini, sizeof ini, "%s\\tlou-coop.ini", g_dir);
+    g_hideUser    = GetPrivateProfileIntA("Coop", "HideXInputUser", 1, ini);
+    g_driveUser   = GetPrivateProfileIntA("Coop", "DriveXInputUser", 1, ini);
+    g_enableDrive = GetPrivateProfileIntA("Coop", "EnableBuddyDrive", 1, ini);
+    g_relative    = GetPrivateProfileIntA("Coop", "FlipX", 0, ini);
+    g_deadzone    = ini_float("Coop", "Deadzone", 0.25f, ini);
+    g_runThreshold = ini_float("Coop", "RunThreshold", 0.75f, ini);
+    g_pathDist    = ini_float("Coop", "PathDistance", 3.0f, ini);
+    g_cameraRelative = GetPrivateProfileIntA("Coop", "CameraRelative", 1, ini);
+    g_localSpace  = GetPrivateProfileIntA("Coop", "LocalSpace", 0, ini);
+    g_driveAfter  = GetPrivateProfileIntA("Coop", "DriveAfterAI", 1, ini);
+    g_stopOnGrab  = GetPrivateProfileIntA("Coop", "StopOnGrab", 1, ini);
+    g_camForce    = GetPrivateProfileIntA("Coop", "CamForceSwap", 0, ini);
+    g_stopOnRelease = GetPrivateProfileIntA("Coop", "StopOnRelease", 1, ini);
+    g_moveMode    = GetPrivateProfileIntA("Coop", "MoveMode", 0, ini);
+    g_pathIntervalMs = GetPrivateProfileIntA("Coop", "PathIntervalMs", 250, ini);
+    g_pathDistance = ini_float("Coop", "PathDistance", 4.0f, ini);
+    GetPrivateProfileStringA("Coop", "DisableBuddySkills", g_disableList, g_disableList, sizeof g_disableList, ini);
+    g_minIntervalMs = GetPrivateProfileIntA("Coop", "MinIntervalMs", 0, ini);
+    GetPrivateProfileStringA("Coop", "Buddy", "ellie", g_buddy, sizeof g_buddy, ini);
+    GetPrivateProfileStringA("Coop", "Buddies", g_buddyList, g_buddyList, sizeof g_buddyList, ini);
+    GetPrivateProfileStringA("Coop", "ThrowRT", "brick", g_throwRT, sizeof g_throwRT, ini);
+    GetPrivateProfileStringA("Coop", "ThrowRB", "bottle", g_throwRB, sizeof g_throwRB, ini);
+    g_buddySid = sid64(g_buddy);
+
+    g_base = (uint8_t *)GetModuleHandleA(NULL);
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != EXPECTED_TIMESTAMP) {
+        coop_log("tlou-coop v2: unsupported game build (PE timestamp %08lx, expected %08x). Nothing patched.",
+                 nt->FileHeader.TimeDateStamp, EXPECTED_TIMESTAMP);
+        return TRUE;
+    }
+    native_move_in_dir = (Native_t)(g_base + RVA_NATIVE_MOVE_IN_DIR);
+    npc_lookup = (NpcLookup_t)(g_base + RVA_NPC_LOOKUP);
+
+    real_XInputGetState = (XInputGetState_t)patch_iat((HMODULE)g_base, "XINPUT1_4.dll", NULL, 2, hk_XInputGetState);
+    QueryPerformanceFrequency(&g_qpf);
+    xi_direct = real_XInputGetState;
+    int upd = hook_npc_update();
+    int camh = hook_cam_target();
+    g_camYawSpeed = ini_float("Coop", "CamYawSpeed", 2.5f, ini);
+    int rch = GetPrivateProfileIntA("Coop", "RenderCamShift", 0, ini) ? hook_setrendercam() : 0;   // experimental, off by default
+    coop_log("render camera hook=%s", rch ? "ok" : "MISSING (prologue mismatch)");
+    coop_log("camera target hook=%s", camh ? "ok" : "MISSING (prologue mismatch)");
+    coop_log("Npc::Update hook=%s", upd ? "ok" : "MISSING (prologue mismatch)");
+    int hooked = 0;
+    for (unsigned i = 0; i < N_SKILLS; i++) {
+        void **slot = (void **)(g_base + SKILL_SLOTS[i]);
+        if (*slot != (void *)(g_base + SKILL_EVALS[i])) { coop_log("skill %s: unexpected Eval pointer, not hooked", SKILL_NAMES[i]); continue; }
+        real_Eval[i] = (SkillEval_t)*slot;
+        patch_ptr(slot, (void *)hk_Eval);
+        hooked++;
+    }
+
+    coop_log("tlou-coop v2 loaded. XInput hook=%s Eval hooks=%s (%d) | hide pad index %d, drive from pad index %d, buddy=%s sid=%016llx, drive=%d",
+             real_XInputGetState ? "ok" : "MISSING", hooked ? "ok" : "MISSING", hooked, g_hideUser, g_driveUser, g_buddy,
+             (unsigned long long)g_buddySid, g_enableDrive);
+    CreateThread(NULL, 0, report_thread, NULL, 0, NULL);
+    CreateThread(NULL, 0, cmd_thread, NULL, 0, NULL);
+    return TRUE;
+}
