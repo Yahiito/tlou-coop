@@ -169,3 +169,16 @@
   - With TAA/DLSS off and those motion blur settings off, alternating Joel/Ellie frames is still smeared (directional blur) → remaining
     blur probably from the player's Motion Blur option or other temporal passes. Not solved.
   - Remaining plan for a real split screen: kill all camera-motion-based effects for the alternated frames + D3D12 Present compositing.
+
+## 2026-11-29 18:00 — SPLIT SCREEN WORKS (Joel left, companion right)
+- Recipe (commands): `POKE8 38db514 0` (engine TAA off → DLSS off too), `ALT 1` (every other frame from the companion camera),
+  `SPLITSCREEN 1` (compositor).
+- Motion blur fix: SetRenderCamera (0x1F0D9E0) copies the previous primary camera into s_prevRenderCamera[idx] (base+0x65821E0,
+  stride 0x3D0) before installing the new one. With alternating views that "previous" camera belonged to the other character → giant
+  motion vectors. The plugin keeps one history per view and writes back the view's own previous camera after each call (engine copy
+  fn 0x11D9410). Result: both views crisp.
+- Compositor (src/split_d3d12.c): a dummy D3D12 device + swap chain on a hidden window gives the DXGI swap chain vtable → Present (slot 8)
+  and Present1 (slot 22) patched; the command queue vtable slot 10 (ExecuteCommandLists) is patched to capture the game's last DIRECT
+  queue (the swap chain is wrapped by Streamline, GetDevice(queue) fails). Each Present: copy the centre half of the back buffer into the
+  left/right half of a persistent texture (view = present parity, PHASE 0 is correct), copy the texture back, then present.
+- Each view runs at ~half the frame rate (~32 fps at 64 fps). Views are centre crops (narrower horizontal FOV).

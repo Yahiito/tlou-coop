@@ -42,7 +42,11 @@ static const uint8_t RENDERCAM_PROLOGUE[15] = { 0x48,0x8b,0xc4, 0x48,0x89,0x58,0
 #define RVA_PLAY_TASK_RAW 0x1362748   // smoke-test "play-task <menu> <task>" (navigates Tasks|Play Task|menu|task)
 static char g_taskCmd[256];
 static volatile LONG g_taskPending;
-static uint64_t g_rsbSid; static int g_rsbVal; static volatile LONG g_rsbPending;   // render setting bool to set on the game thread
+static uint64_t g_rsbSid; static int g_rsbVal; static volatile LONG g_rsbPending;
+extern volatile LONG g_splitCompose, g_splitPhase;
+int split_install(void);
+void split_stats(LONG *calls, LONG *composed);
+static volatile LONG g_splitInstallReq;   // render setting bool to set on the game thread
 #define RVA_SET_RENDER_CAMERA 0x1F0D9E0  // SetRenderCamera(screenIndex, RenderCamera*)
 #define RVA_RENDERCAM_UPDATE  0x1F0B070  // RenderCamera::UpdateMatrices(cam, Point* origin or NULL)
 static const uint8_t SETRC_PROLOGUE[15] = { 0x48,0x89,0x5c,0x24,0x08, 0x48,0x89,0x6c,0x24,0x10, 0x48,0x89,0x74,0x24,0x18 };
@@ -126,7 +130,7 @@ static NpcUpdate_t npc_update_tramp;
 static volatile LONG update_calls, update_buddy;
 static XInputGetState_t xi_direct;   // real XInputGetState, for our own polling
 
-static void coop_log(const char *fmt, ...);
+void coop_log(const char *fmt, ...);
 static void *find_buddy(void);
 static void drive_buddy(void *npc);
 
@@ -383,6 +387,7 @@ static void sl_install(void) {
 static uint64_t hk_SetRenderCamera(unsigned idx, void *cam) {
     InterlockedIncrement(&setrc_calls);
     if (idx == 0) sl_install();
+    if (idx == 0 && g_splitInstallReq) { g_splitInstallReq = 0; if (split_install()) g_splitCompose = 1; }
     if (idx == 0 && g_rsbPending) {   // SetRenderSettingBool(unused, sid, value)
         g_rsbPending = 0;
         ((void (*)(void *, uint64_t, int))(g_base + 0x1F02EA8))(NULL, g_rsbSid, g_rsbVal);
@@ -412,7 +417,19 @@ static uint64_t hk_SetRenderCamera(unsigned idx, void *cam) {
         make_buddy_cam(g_rcMain, g_rcCopy1);     // screen 1 = the companion
         cam = g_rcCopy1;
     }
-    return setrc_tramp(idx, cam);
+    uint64_t r = setrc_tramp(idx, cam);
+    if (idx == 0 && cam && g_altFrames) {
+        // per-view history: the engine just copied the other view's camera into s_prevRenderCamera[0];
+        // put back this view's own previous camera so motion vectors stay small
+        static __attribute__((aligned(64))) uint8_t last[2][0x400];
+        static int have[2];
+        int v = (frameNo & 1) ? 1 : 0;
+        typedef void (*RcCopy_t)(void *dst, const void *src);
+        RcCopy_t rccopy = (RcCopy_t)(g_base + 0x11D9410);
+        if (have[v]) rccopy(g_base + 0x65821E0, last[v]);
+        rccopy(last[v], cam); have[v] = 1;
+    }
+    return r;
 }
 static int hook_setrendercam(void) {
     uint8_t *fn = g_base + RVA_SET_RENDER_CAMERA;
@@ -464,7 +481,7 @@ static int hook_npc_update(void) {
     return 1;
 }
 
-static void coop_log(const char *fmt, ...) {
+void coop_log(const char *fmt, ...) {
     char path[MAX_PATH]; snprintf(path, sizeof path, "%s\\tlou-coop.log", g_dir);
     FILE *f = fopen(path, "a"); if (!f) return;
     SYSTEMTIME t; GetLocalTime(&t);
@@ -717,6 +734,7 @@ static DWORD WINAPI report_thread(LPVOID p) {
         {
             char rcs[512]; int q = 0; rcs[0] = 0;
             for (int i = 0; i < 16 && rc_callers[i]; i++) q += snprintf(rcs + q, sizeof rcs - q, " %llx:%ld", (unsigned long long)rc_callers[i], rc_callerCount[i]);
+            { LONG pc, pcc; split_stats(&pc, &pcc); coop_log("present calls=%ld composed=%ld", pc, pcc); }
             coop_log("render cam: sl calls=%ld resets=%ld | setrc calls=%ld idx1=%ld split=%ld moved=%ld yaw=%.2f | calls=%ld shifted=%ld view mode=%d callers:%s", sl_calls, sl_resets, setrc_calls, setrc_idx1, g_splitCam, setrc_moved, g_camYaw, rc_calls, rc_shifted, *(volatile int *)(g_base + RVA_RENDER_VIEW_MODE), rcs);
         }
         if (xi_direct) for (DWORD u = 0; u < 4; u++) {
@@ -754,6 +772,11 @@ static DWORD WINAPI cmd_thread(LPVOID p) {
             } else coop_log("poke refused");
             fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
         }
+        if (!strcmp(word, "SPLITSCREEN")) {   // SPLITSCREEN 1: Joel left / companion right (needs ALT 1), 0: off
+            if (lx) g_splitInstallReq = 1; else g_splitCompose = 0;
+            coop_log("split screen compose -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
+        }
+        if (!strcmp(word, "PHASE")) { g_splitPhase = lx; coop_log("split phase -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "RSB")) {   // RSB <render-setting-name> <0|1>, e.g. RSB post:mblur-enable 0
             fseek(f, pos0, SEEK_SET);
             char w2[16], name[96]; int val = 0;
