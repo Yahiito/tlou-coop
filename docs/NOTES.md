@@ -153,3 +153,8 @@
   ghosting. A real split screen this way would need temporal effects off + a D3D12 Present hook compositing the two halves (30 fps each).
 - Deploy note: device_commit_files can send a stale copy if called right after writing the file — verify with md5 after staging back.
 - 2026-11-29: companion camera + right-stick yaw verified in game (no crash); the virtual pad accepts an optional 6th value (RX).
+- 2026-11-29 throws: npc-buddy-request-throw-at-point queues a request in the buddy combat/throwing logic (npc+0x3518, post fn 0x14BBC3C).
+  The queue is consumed by BuddyCombatSkill (buddy-combat-skill.cpp: HoldPosition::NotifyOfThrow, ~0x15D98B4) → throws only happen in
+  combat. Tested on Ellie outside combat and at the start of out-downtown-tilted-building-infected-cafeteria-fight (not engaged yet): no
+  throw. Same skill has `Supply::OnEnter` + "BehaviorGift" = the buddy handing supplies to the player — lead for "pick up items for Joel".
+- The companion camera survives a checkpoint load (no crash with the freshness check).
