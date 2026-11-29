@@ -759,15 +759,16 @@ static DWORD WINAPI cmd_thread(LPVOID p) {
             fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
         }
         fseek(f, pos0, SEEK_SET);
-        int n = fscanf(f, "%d %d %d %d %d", &lx, &ly, &btn, &rt, &ms);
+        int rx = 0;
+        int n = fscanf(f, "%d %d %d %d %d %d", &lx, &ly, &btn, &rt, &ms, &rx);   // optional 6th value: right stick X
         fclose(f);
-        if (n == 5 && ms > 0) {
+        if (n >= 5 && ms > 0) {
             XSTATE v; memset(&v, 0, sizeof v);
-            v.Gamepad.sThumbLX = (SHORT)lx; v.Gamepad.sThumbLY = (SHORT)ly; v.Gamepad.wButtons = (WORD)btn; v.Gamepad.bRightTrigger = (BYTE)rt;
+            v.Gamepad.sThumbLX = (SHORT)lx; v.Gamepad.sThumbLY = (SHORT)ly; v.Gamepad.wButtons = (WORD)btn; v.Gamepad.bRightTrigger = (BYTE)rt; v.Gamepad.sThumbRX = (SHORT)rx;
             vpad = v;
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
             vpadUntil = now.QuadPart + (LONGLONG)ms * g_qpf.QuadPart / 1000;
-            coop_log("virtual pad2: LX=%d LY=%d buttons=%04x RT=%d for %d ms", lx, ly, btn, rt, ms);
+            coop_log("virtual pad2: LX=%d LY=%d buttons=%04x RT=%d RX=%d for %d ms", lx, ly, btn, rt, rx, ms);
         }
         f = fopen(path, "w"); if (f) fclose(f);   // consume
     }

@@ -152,3 +152,4 @@
 - `ALT 1` experiment (every other frame from Ellie's camera on screen 0): works, but DLSS/TAA and motion blur mix both views → heavy
   ghosting. A real split screen this way would need temporal effects off + a D3D12 Present hook compositing the two halves (30 fps each).
 - Deploy note: device_commit_files can send a stale copy if called right after writing the file — verify with md5 after staging back.
+- 2026-11-29: companion camera + right-stick yaw verified in game (no crash); the virtual pad accepts an optional 6th value (RX).
