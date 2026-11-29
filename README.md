@@ -11,11 +11,14 @@ pendant que la manette 1 joue Joel.
 - Le compagnon ne bouge plus tout seul (ses IA suivre/explorer/mener sont coupées) et s'arrête quand on lâche le stick.
 - Repli automatique : Ellie → Tess → Bill → Henry → Sam → Tommy…
 - **Croix / A + stick** : mode chemin (le compagnon suit la navigation du jeu, peut franchir des obstacles).
-- **SELECT / SHARE** sur la manette 2 : la caméra passe derrière le compagnon ; **stick droit** de la manette 2 pour la tourner.
+- **Écran scindé** : **SELECT / SHARE** sur la manette 2 l'active ou le coupe — Joel à gauche, le compagnon à droite, chacun avec sa caméra.
+  **Stick droit** de la manette 2 = caméra du compagnon ; ses déplacements suivent sa caméra.
+  Chaque vue tourne à environ la moitié des images/s du jeu ; l'anti-aliasing temporel et le DLSS sont coupés tant que l'écran est scindé.
+  Avec `SplitScreen=0` dans le `.ini`, SELECT met plutôt toute la caméra sur le compagnon.
 
 ## En cours
-- Écran scindé (le moteur a gardé un mode 2 écrans caché, voir `docs/NOTES.md`).
 - Lancer briques / bouteilles, ramasser des objets pour Joel, escalade.
+- Écran scindé : champ de vision élargi pour chaque moitié, séparation entre les deux vues.
 
 ## Installation
 1. Installer le *Mod Loader for The Last of Us Part I* (Declan7, Nexus Mods), avec `LoadAsi=1`.

@@ -43,10 +43,7 @@ static const uint8_t RENDERCAM_PROLOGUE[15] = { 0x48,0x8b,0xc4, 0x48,0x89,0x58,0
 static char g_taskCmd[256];
 static volatile LONG g_taskPending;
 static uint64_t g_rsbSid; static int g_rsbVal; static volatile LONG g_rsbPending;
-extern volatile LONG g_splitCompose, g_splitPhase;
-int split_install(void);
-void split_stats(LONG *calls, LONG *composed);
-static volatile LONG g_splitInstallReq;   // render setting bool to set on the game thread
+   // render setting bool to set on the game thread
 #define RVA_SET_RENDER_CAMERA 0x1F0D9E0  // SetRenderCamera(screenIndex, RenderCamera*)
 #define RVA_RENDERCAM_UPDATE  0x1F0B070  // RenderCamera::UpdateMatrices(cam, Point* origin or NULL)
 static const uint8_t SETRC_PROLOGUE[15] = { 0x48,0x89,0x5c,0x24,0x08, 0x48,0x89,0x6c,0x24,0x10, 0x48,0x89,0x74,0x24,0x18 };
@@ -104,6 +101,22 @@ static volatile LONG rc_calls, rc_shifted;
 static uintptr_t rc_callers[16]; static volatile LONG rc_callerCount[16];
 static volatile LONG g_camOnBuddy;       // toggled by pad 2 BACK/SHARE
 static volatile float g_camYaw;          // extra yaw of the companion camera (radians)
+static volatile LONG g_altFrames;        // every other frame rendered from the companion camera
+extern volatile LONG g_splitCompose, g_splitPhase;
+int split_install(void);
+void split_stats(LONG *calls, LONG *composed);
+static volatile LONG g_splitInstallReq;
+void coop_log(const char *fmt, ...);
+static int g_splitMode;                  // ini SplitScreen=1: pad 2 BACK toggles the split screen instead of the full camera swap
+static volatile LONG g_splitOn;
+#define RVA_TAA_ENABLE 0x38DB514         // render settings bool "Enable Temporal AA" (off also turns DLSS off)
+static void split_set(int on) {         // game thread
+    g_splitOn = on;
+    *(volatile uint8_t *)(g_base + RVA_TAA_ENABLE) = on ? 0 : 1;   // temporal AA mixes the two views
+    g_altFrames = on;
+    if (on) g_splitInstallReq = 1; else g_splitCompose = 0;
+    coop_log("split screen %s", on ? "ON" : "OFF");
+}
 static float g_camYawSpeed = 2.5f;
 static int g_setrcHooked;
 static int g_devGitPush;
@@ -198,12 +211,14 @@ static void buddy_actions(void *npc) {
     WORD b = P.Gamepad.wButtons; BYTE rt = P.Gamepad.bRightTrigger;
     if (rt > 160 && prevRT <= 160) buddy_throw(npc, g_throwRT);
     if ((b & 0x0200) && !(prevButtons & 0x0200)) buddy_throw(npc, g_throwRB);   // RB / R1
-    if ((b & 0x0020) && !(prevButtons & 0x0020)) {                              // BACK / SHARE: camera on companion
+    if ((b & 0x0020) && !(prevButtons & 0x0020) && g_splitMode) {               // BACK / SHARE: split screen on/off
+        split_set(!g_splitOn);
+    } else if ((b & 0x0020) && !(prevButtons & 0x0020)) {                       // BACK / SHARE: camera on companion
         g_camOnBuddy = !g_camOnBuddy;
         uint32_t bit = *(uint32_t *)(g_base + RVA_CAM_TARGET_TYPEBIT);
         coop_log("camera on companion: %s (companion passes camera type check: %d)", g_camOnBuddy ? "ON" : "OFF", obj_has_typebit(npc, bit));
     }
-    if (g_camOnBuddy) {   // right stick of pad 2 turns the companion's camera
+    if (g_camOnBuddy || g_altFrames) {   // right stick of pad 2 turns the companion's camera
         static LARGE_INTEGER last; LARGE_INTEGER now; QueryPerformanceCounter(&now);
         float dt = last.QuadPart ? (float)(now.QuadPart - last.QuadPart) / (float)g_qpf.QuadPart : 0.f;
         if (dt > 0.1f) dt = 0.1f;
@@ -345,7 +360,7 @@ static __attribute__((aligned(64))) uint8_t g_rcCopy[0x400];
 static volatile LONG setrc_calls, setrc_moved;
 static void rot_y(float *v, float c, float s) { float x = v[0], z = v[2]; v[0] = x * c + z * s; v[2] = -x * s + z * c; }
 static __attribute__((aligned(64))) uint8_t g_rcMain[0x400], g_rcCopy1[0x400];
-static volatile LONG g_haveMain, g_splitCam, setrc_idx1, g_altFrames;
+static volatile LONG g_haveMain, g_splitCam, setrc_idx1;
 // build the companion's view from Joel's camera: same offset from the character, plus the player-2 yaw
 static void make_buddy_cam(const void *src, uint8_t *dst) {
     memcpy(dst, src, 0x3d0);
@@ -551,7 +566,7 @@ static int camera_basis(float *fwd, float *right) {
     float lf = sqrtf(fwd[0]*fwd[0] + fwd[2]*fwd[2]);
     if (lf < 1e-3f) return 0;
     fwd[0] /= lf; fwd[2] /= lf;
-    if (g_camOnBuddy && g_setrcHooked) rot_y(fwd, cosf(g_camYaw), sinf(g_camYaw));
+    if ((g_camOnBuddy || g_altFrames) && g_setrcHooked) rot_y(fwd, cosf(g_camYaw), sinf(g_camYaw));
     g_lastCam = player;
     right[0] = -fwd[2]; right[1] = 0; right[2] = fwd[0];   // y-up; sign checked at runtime (FlipX)
     return 1;
@@ -888,6 +903,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID r) {
     int upd = hook_npc_update();
     int camh = hook_cam_target();
     g_devGitPush = GetPrivateProfileIntA("Coop", "DevGitPush", 0, ini);
+    g_splitMode = GetPrivateProfileIntA("Coop", "SplitScreen", 0, ini);
     g_camYawSpeed = ini_float("Coop", "CamYawSpeed", 2.5f, ini);
     int rch = GetPrivateProfileIntA("Coop", "RenderCamShift", 0, ini) ? hook_setrendercam() : 0;   // experimental, off by default
     coop_log("render camera hook=%s", rch ? "ok" : "MISSING (prologue mismatch)");

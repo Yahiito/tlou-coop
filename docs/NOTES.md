@@ -182,3 +182,5 @@
   queue (the swap chain is wrapped by Streamline, GetDevice(queue) fails). Each Present: copy the centre half of the back buffer into the
   left/right half of a persistent texture (view = present parity, PHASE 0 is correct), copy the texture back, then present.
 - Each view runs at ~half the frame rate (~32 fps at 64 fps). Views are centre crops (narrower horizontal FOV).
+- One-button split screen: ini `SplitScreen=1` → pad 2 BACK/SHARE toggles it (TAA byte off + ALT + compositor). In split mode the
+  right stick yaw and the camera-relative movement use the companion's camera. Verified in game (yaw + walking forward).
