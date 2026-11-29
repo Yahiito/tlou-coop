@@ -42,6 +42,7 @@ static const uint8_t RENDERCAM_PROLOGUE[15] = { 0x48,0x8b,0xc4, 0x48,0x89,0x58,0
 #define RVA_PLAY_TASK_RAW 0x1362748   // smoke-test "play-task <menu> <task>" (navigates Tasks|Play Task|menu|task)
 static char g_taskCmd[256];
 static volatile LONG g_taskPending;
+static uint64_t g_rsbSid; static int g_rsbVal; static volatile LONG g_rsbPending;   // render setting bool to set on the game thread
 #define RVA_SET_RENDER_CAMERA 0x1F0D9E0  // SetRenderCamera(screenIndex, RenderCamera*)
 #define RVA_RENDERCAM_UPDATE  0x1F0B070  // RenderCamera::UpdateMatrices(cam, Point* origin or NULL)
 static const uint8_t SETRC_PROLOGUE[15] = { 0x48,0x89,0x5c,0x24,0x08, 0x48,0x89,0x6c,0x24,0x10, 0x48,0x89,0x74,0x24,0x18 };
@@ -359,8 +360,34 @@ static int pos_fresh(void) {
     LARGE_INTEGER t; QueryPerformanceCounter(&t);
     return (t.QuadPart - g_posStamp) < g_qpf.QuadPart / 4;   // updated in the last 250 ms
 }
+// --- DLSS history reset while frames alternate between two cameras (Streamline slSetConstants)
+#define RVA_SL_SETCONSTANTS_PTR 0x48D8710   // game's pointer to sl.interposer!slSetConstants
+typedef int (*SlSetConstants_t)(void *constants, void *frame, void *viewport);
+static SlSetConstants_t sl_orig;
+static volatile LONG sl_calls, sl_resets;
+static int g_slResetOff = 447;   // sl::Constants::reset (char) — checked against the log dump
+static int sl_wrap(void *c, void *frame, void *vp) {
+    LONG n = InterlockedIncrement(&sl_calls);
+    if (n == 30 && c) {   // one dump to check the layout
+        uint8_t *b = c; char hex[128]; int q = 0;
+        for (int i = 436; i < 456; i++) q += snprintf(hex + q, sizeof hex - q, "%02x ", b[i]);
+        coop_log("sl constants @436: %s (size field %llu)", hex, (unsigned long long)*(uint64_t *)(b + 24));
+    }
+    if (g_altFrames && c && g_slResetOff > 0) { ((uint8_t *)c)[g_slResetOff] = 1; InterlockedIncrement(&sl_resets); }
+    return sl_orig(c, frame, vp);
+}
+static void sl_install(void) {
+    void **pp = (void **)(g_base + RVA_SL_SETCONSTANTS_PTR);
+    if (*pp && *pp != (void *)sl_wrap) { sl_orig = (SlSetConstants_t)*pp; *pp = (void *)sl_wrap; coop_log("slSetConstants wrapped (orig %p)", sl_orig); }
+}
 static uint64_t hk_SetRenderCamera(unsigned idx, void *cam) {
     InterlockedIncrement(&setrc_calls);
+    if (idx == 0) sl_install();
+    if (idx == 0 && g_rsbPending) {   // SetRenderSettingBool(unused, sid, value)
+        g_rsbPending = 0;
+        ((void (*)(void *, uint64_t, int))(g_base + 0x1F02EA8))(NULL, g_rsbSid, g_rsbVal);
+        coop_log("render setting %016llx = %d", (unsigned long long)g_rsbSid, g_rsbVal);
+    }
     if (idx == 0 && g_taskPending) {   // frame setup runs every frame, also on menus
         g_taskPending = 0;
         void **st = (void **)(g_base + 0x480AD68);   // smoke-test state, not allocated in the retail game
@@ -690,7 +717,7 @@ static DWORD WINAPI report_thread(LPVOID p) {
         {
             char rcs[512]; int q = 0; rcs[0] = 0;
             for (int i = 0; i < 16 && rc_callers[i]; i++) q += snprintf(rcs + q, sizeof rcs - q, " %llx:%ld", (unsigned long long)rc_callers[i], rc_callerCount[i]);
-            coop_log("render cam: setrc calls=%ld idx1=%ld split=%ld moved=%ld yaw=%.2f | calls=%ld shifted=%ld view mode=%d callers:%s", setrc_calls, setrc_idx1, g_splitCam, setrc_moved, g_camYaw, rc_calls, rc_shifted, *(volatile int *)(g_base + RVA_RENDER_VIEW_MODE), rcs);
+            coop_log("render cam: sl calls=%ld resets=%ld | setrc calls=%ld idx1=%ld split=%ld moved=%ld yaw=%.2f | calls=%ld shifted=%ld view mode=%d callers:%s", sl_calls, sl_resets, setrc_calls, setrc_idx1, g_splitCam, setrc_moved, g_camYaw, rc_calls, rc_shifted, *(volatile int *)(g_base + RVA_RENDER_VIEW_MODE), rcs);
         }
         if (xi_direct) for (DWORD u = 0; u < 4; u++) {
             XSTATE st; DWORD r = xi_direct(u, &st);
@@ -721,12 +748,19 @@ static DWORD WINAPI cmd_thread(LPVOID p) {
         if (!strcmp(word, "POKE8") || !strcmp(word, "POKE32")) {   // POKEx <hex rva> <value>, render settings only
             fseek(f, pos0, SEEK_SET);
             char w2[16]; unsigned rva = 0; int val = 0;
-            if (fscanf(f, "%15s %x %d", w2, &rva, &val) == 3 && rva >= 0x38DA770 && rva < 0x38DB000) {
+            if (fscanf(f, "%15s %x %d", w2, &rva, &val) == 3 && rva >= 0x38DA770 && rva < 0x38DC000) {
                 if (word[4] == '8') *(volatile uint8_t *)(g_base + rva) = (uint8_t)val; else *(volatile int *)(g_base + rva) = val;
                 coop_log("poke %s %x = %d", word, rva, val);
             } else coop_log("poke refused");
             fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
         }
+        if (!strcmp(word, "RSB")) {   // RSB <render-setting-name> <0|1>, e.g. RSB post:mblur-enable 0
+            fseek(f, pos0, SEEK_SET);
+            char w2[16], name[96]; int val = 0;
+            if (fscanf(f, "%15s %95s %d", w2, name, &val) == 3) { g_rsbSid = sid64(name); g_rsbVal = val; g_rsbPending = 1; coop_log("render setting %s -> %d", name, val); }
+            fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
+        }
+        if (!strcmp(word, "SLRESET")) { g_slResetOff = lx; coop_log("sl reset offset -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "ALT")) { g_altFrames = lx; coop_log("alternate frames -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "SPLIT")) { g_splitCam = lx; coop_log("split camera -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "PUSH")) {   // developer helper: run tlou-coop-github\push-auto.bat (ini DevGitPush=1 only)

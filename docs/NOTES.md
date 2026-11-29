@@ -158,3 +158,14 @@
   combat. Tested on Ellie outside combat and at the start of out-downtown-tilted-building-infected-cafeteria-fight (not engaged yet): no
   throw. Same skill has `Supply::OnEnter` + "BehaviorGift" = the buddy handing supplies to the player — lead for "pick up items for Joel".
 - The companion camera survives a checkpoint load (no crash with the freshness check).
+- 2026-11-29 evening, alternate-frame split screen, round 2:
+  - Mode 2 + Ellie camera on screen 1, 6 captures in a row: only Joel's view is ever shown (brief stretched frame on switch). The engine's
+    hidden split screen does not present screen 1 on PC.
+  - Streamline pointer slot *(base+0x48D8710) (slSetConstants, SL 1.x signature (constants, frameIndex, id)) stays NULL at runtime → DLSS
+    is not driven through it; wrapper never installed.
+  - Engine TAA bool at 0x38DB514 (render settings +0xDA4): POKE 0 turns TAA off AND switches DLSS off (overlay line disappears).
+  - Render settings by name: SetRenderSettingBool(NULL, SID(name), value) RVA 0x1F02EA8 — command `RSB <name> <0|1>`. Names:
+    post:enable-temporal-aa, post:mblur-enable, post:mblur-blur-enable, post:mblur-wip-enable (+ many post:dof-*, post:mblur-*).
+  - With TAA/DLSS off and those motion blur settings off, alternating Joel/Ellie frames is still smeared (directional blur) → remaining
+    blur probably from the player's Motion Blur option or other temporal passes. Not solved.
+  - Remaining plan for a real split screen: kill all camera-motion-based effects for the alternated frames + D3D12 Present compositing.
