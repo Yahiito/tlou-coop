@@ -193,7 +193,96 @@ static void suppress_buddy_ai(void *npc) {
     if (en && g_disableMask) *(uint64_t *)((uint8_t *)en + 8) &= ~g_disableMask;
 }
 
+// --- every NPC seen by Npc::Update this second (game thread only)
+#define MAXNPC 96
+typedef struct { void *npc; uint64_t sid; float pos[3]; uint8_t faction; LONGLONG seen; } NpcSeen;
+static NpcSeen g_npcs[MAXNPC];
+static void npc_seen(void *npc) {
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    int slot = -1;
+    for (int i = 0; i < MAXNPC; i++) {
+        if (g_npcs[i].npc == npc) { slot = i; break; }
+        if (slot < 0 && (!g_npcs[i].npc || t.QuadPart - g_npcs[i].seen > g_qpf.QuadPart)) slot = i;
+    }
+    if (slot < 0) return;
+    const float *p = (const float *)((uint8_t *)npc + 0x1B0);
+    NpcSeen *e = &g_npcs[slot];
+    e->npc = npc; e->sid = *(uint64_t *)((uint8_t *)npc + 0xB8); e->faction = *(uint8_t *)((uint8_t *)npc + 0x288);
+    e->pos[0] = p[0]; e->pos[1] = p[1]; e->pos[2] = p[2]; e->seen = t.QuadPart;
+}
+static int npc_is_dead(void *npc) {   // Npc vtable +0xE08 (used by npc-alive?)
+    typedef char (*IsDead_t)(void *);
+    return ((IsDead_t)((*(void ***)npc)[0xE08 / 8]))(npc) != 0;
+}
+// nearest living NPC of another faction than the companion, within maxDist metres (game thread)
+static NpcSeen *nearest_enemy(void *buddy, float maxDist) {
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    uint8_t bf = *(uint8_t *)((uint8_t *)buddy + 0x288);
+    const float *bp = (const float *)((uint8_t *)buddy + 0x1B0);
+    NpcSeen *best = NULL; float bestD = maxDist * maxDist;
+    for (int i = 0; i < MAXNPC; i++) {
+        NpcSeen *e = &g_npcs[i];
+        if (!e->npc || e->npc == buddy || t.QuadPart - e->seen > g_qpf.QuadPart / 2) continue;
+        if (e->faction == bf || !e->sid) continue;
+        float dx = e->pos[0] - bp[0], dy = e->pos[1] - bp[1], dz = e->pos[2] - bp[2], d = dx * dx + dy * dy + dz * dz;
+        if (d < bestD && !npc_is_dead(e->npc)) { bestD = d; best = e; }
+    }
+    return best;
+}
+// --- pickups near the companion (process manager walk, like count-ammo-pickups-within-region)
+#define RVA_PROC_ITERATE   0x1F5D2A8   // (procMgr, root, callback(proc, ctx) -> bool, ctx, byte)
+#define RVA_PROC_MGR       0x6433198
+#define RVA_IS_KIND_OF     0x1FE9930   // (type bitset = *(proc+0x50), sid) -> bool
+#define RVA_AS_PICKUP      0x170E7EC   // (proc) -> pickup object or NULL
+#define RVA_BF_WORLD_LOC   0x1F120AC   // (BoundFrame*, Locator* out) -> Locator*
+#define RVA_NATIVE_APPLY_PICKUP 0x19CB32C   // player-apply-pickup (pickup)
+typedef struct { float c[3]; float r2; void *found[8]; uint64_t sids[8]; int n; uint64_t kind; } PickScan;
+static char pick_cb(void *proc, PickScan *ps) {
+    if (ps->n >= 8) return 0;
+    if (!((char (*)(void *, uint64_t))(g_base + RVA_IS_KIND_OF))(*(void **)((uint8_t *)proc + 0x50), ps->kind)) return 1;
+    void *pk = ((void *(*)(void *))(g_base + RVA_AS_PICKUP))(proc);
+    if (!pk) return 1;
+    __attribute__((aligned(16))) float loc[8];
+    float *w = ((float *(*)(void *, float *))(g_base + RVA_BF_WORLD_LOC))((uint8_t *)pk + 0x180, loc);
+    float dx = w[0] - ps->c[0], dy = w[1] - ps->c[1], dz = w[2] - ps->c[2];
+    if (dx * dx + dy * dy + dz * dz <= ps->r2) { ps->found[ps->n] = proc; ps->sids[ps->n] = *(uint64_t *)((uint8_t *)proc + 0xB8); ps->n++; }
+    return 1;
+}
+static void buddy_pickup_for_player(void *buddy) {   // game thread
+    void *mgr = *(void **)(g_base + RVA_PROC_MGR);
+    if (!mgr) return;
+    const float *bp = (const float *)((uint8_t *)buddy + 0x1B0);
+    PickScan ps; memset(&ps, 0, sizeof ps);
+    ps.c[0] = bp[0]; ps.c[1] = bp[1]; ps.c[2] = bp[2]; ps.r2 = 2.5f * 2.5f; ps.kind = sid64("ProcessPickup");
+    ((void (*)(void *, void *, void *, void *, char))(g_base + RVA_PROC_ITERATE))(mgr, *(void **)((uint8_t *)mgr + 0x1C0), (void *)pick_cb, &ps, 0);
+    coop_log("pickup scan: %d pickup(s) within 2.5 m of the companion", ps.n);
+    // same steps as player-apply-pickup, but with the object pointer (most pickups have no name)
+    void *pl = ((void *(*)(void *))(g_base + 0x3D5F10))(g_base + 0x5ECAA80);
+    if (!pl) return;
+    for (int i = 0; i < ps.n; i++) {
+        uint8_t *obj = ps.found[i];
+        void **owner = *(void ***)(obj + 0x5A8);
+        if (owner) {   // tell the pickup's owner who took it
+            __attribute__((aligned(16))) uint8_t h[16];
+            ((void *(*)(void *, void *))(g_base + 0x3EFA10))(h, pl);
+            ((void (*)(void *, void *))((*(void ***)owner)[0xD0 / 8]))(owner, h);
+        }
+        void **inv = *(void ***)((uint8_t *)pl + 0x31B8);
+        if (inv) ((void (*)(void *, void *, void *, void *, void *, char, char))((*(void ***)inv)[0x1C0 / 8]))(inv, obj, NULL, NULL, NULL, 0, 0);
+        coop_log("  given to Joel: pickup %p sid %016llx", (void *)obj, (unsigned long long)ps.sids[i]);
+    }
+}
+#define RVA_NATIVE_THROW_AT_NPC 0x1529B08   // npc-buddy-request-throw-at-npc (npc, target npc, item, float 10..30, bool, bool)
+#define RVA_NATIVE_MELEE_TEST   0x152BD20   // npc-debug-only-buddy-melee-test (npc, target npc): sets the buddy melee target
 static void buddy_throw(void *npc, const char *item) {
+    NpcSeen *en = nearest_enemy(npc, 25.0f);
+    if (en) {
+        float dist = 20.0f; uint32_t distBits; memcpy(&distBits, &dist, 4);
+        uint64_t argv[6] = { g_buddySid, en->sid, sid64(item), distBits, 0, 0 }, ret = 0;
+        ((Native_t)(g_base + RVA_NATIVE_THROW_AT_NPC))(&ret, 6, argv, NULL);
+        coop_log("throw %s at enemy %016llx (faction %d) ret=%llu", item, (unsigned long long)en->sid, en->faction, ret);
+        return;
+    }
     float fwd[3], right[3];
     const float *pos = (const float *)((uint8_t *)npc + 0x1B0);
     __attribute__((aligned(16))) float target[4] = { pos[0], pos[1], pos[2], 1.0f };
@@ -211,6 +300,15 @@ static void buddy_actions(void *npc) {
     WORD b = P.Gamepad.wButtons; BYTE rt = P.Gamepad.bRightTrigger;
     if (rt > 160 && prevRT <= 160) buddy_throw(npc, g_throwRT);
     if ((b & 0x0200) && !(prevButtons & 0x0200)) buddy_throw(npc, g_throwRB);   // RB / R1
+    if ((b & 0x2000) && !(prevButtons & 0x2000)) buddy_pickup_for_player(npc);   // B / Circle: pick up nearby items for Joel
+    if ((b & 0x4000) && !(prevButtons & 0x4000)) {                              // X / Square: jump on the nearest enemy
+        NpcSeen *en = nearest_enemy(npc, 6.0f);
+        if (en) {
+            uint64_t argv[2] = { g_buddySid, en->sid }, ret = 0;
+            ((Native_t)(g_base + RVA_NATIVE_MELEE_TEST))(&ret, 2, argv, NULL);
+            coop_log("melee target -> %016llx (faction %d)", (unsigned long long)en->sid, en->faction);
+        } else coop_log("melee: no enemy within 6 m");
+    }
     if ((b & 0x0020) && !(prevButtons & 0x0020) && g_splitMode) {               // BACK / SHARE: split screen on/off
         split_set(!g_splitOn);
     } else if ((b & 0x0020) && !(prevButtons & 0x0020)) {                       // BACK / SHARE: camera on companion
@@ -232,6 +330,10 @@ static void buddy_actions(void *npc) {
 static volatile LONG g_dumpReq;
 static void split_dump(void) {
     uint8_t *b = g_base;
+    { LARGE_INTEGER t; QueryPerformanceCounter(&t);
+      for (int i = 0; i < MAXNPC; i++) if (g_npcs[i].npc && t.QuadPart - g_npcs[i].seen < g_qpf.QuadPart)
+        coop_log("  npc %p sid %016llx faction %d pos (%.1f %.1f %.1f)%s", g_npcs[i].npc, (unsigned long long)g_npcs[i].sid, g_npcs[i].faction,
+                 g_npcs[i].pos[0], g_npcs[i].pos[1], g_npcs[i].pos[2], g_npcs[i].npc == g_lastBuddy ? " <- companion" : ""); }
     int *mode = (int *)(b + 0x38DA770);
     coop_log("split dump: mode=%d override=%d configured=%d splitflag(+e0)=%d hackcam(+270)=%d", mode[0], mode[1], mode[2], *(int *)(b + 0x38DA850), *(uint8_t *)(b + 0x38DA9E0));
     for (int i = 0; i < 2; i++) {
@@ -247,6 +349,7 @@ static void split_dump(void) {
 }
 static void hk_NpcUpdate(void *npc) {
     if (g_dumpReq) { g_dumpReq = 0; split_dump(); }
+    npc_seen(npc);
     InterlockedIncrement(&update_calls);
     if (g_driveAfter) npc_update_tramp(npc);   // let the AI decide first, then override it
     if (g_enableDrive) {

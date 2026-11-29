@@ -184,3 +184,16 @@
 - Each view runs at ~half the frame rate (~32 fps at 64 fps). Views are centre crops (narrower horizontal FOV).
 - One-button split screen: ini `SplitScreen=1` → pad 2 BACK/SHARE toggles it (TAA byte off + ALT + compositor). In split mode the
   right stick yaw and the camera-relative movement use the companion's camera. Verified in game (yaw + walking forward).
+
+## 2026-11-29 evening — companion gameplay
+- NPC fields: user id SID at npc+0xB8 (alt name +0xC8), faction byte at npc+0x288 (npc-get-faction-id), IsDead = vtable +0xE08.
+  Observed in out-downtown-tilted-building-infected-cafeteria-fight: Ellie & Tess faction 4, infected faction 3.
+- The plugin records every NPC seen by Npc::Update (pointer, sid, faction, pos) → nearest living NPC of another faction.
+- X/Square: npc-debug-only-buddy-melee-test (0x152BD20, args buddy sid, target sid) → writes the target handle into
+  [buddy+0x3518]+0x540 (buddy melee target). Called OK (log), visible result needs combat engaged — untested in a real fight.
+- RT/RB: npc-buddy-request-throw-at-npc (0x1529B08: buddy, target, item symbol, float 10..30, bool, bool) on the nearest enemy.
+- B/Circle: pickups near the companion: process walk 0x1F5D2A8(procMgr=*(base+0x6433198), root=procMgr+0x1C0, cb(proc,ctx), ctx, 0),
+  type test IsKindOf(*(proc+0x50), SID("ProcessPickup")) 0x1FE9930, pickup cast 0x170E7EC, world locator of pickup+0x180 via 0x1F120AC.
+  Given to Joel like player-apply-pickup (0x19CB32C): owner = *(obj+0x5A8) → vtbl[0xD0](owner, handle(player)); inventory =
+  *(player+0x31B8) → vtbl[0x1C0](inv, obj, 0, 0, 0, 0, 0). First test: 0 pickups within 2.5 m (nothing nearby) — giving untested.
+- Inventory: the game has one backpack UI (Joel, pad 1). The companion has no inventory in the game.

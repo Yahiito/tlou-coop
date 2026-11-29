@@ -16,6 +16,17 @@ pendant que la manette 1 joue Joel.
   Chaque vue tourne à environ la moitié des images/s du jeu ; l'anti-aliasing temporel et le DLSS sont coupés tant que l'écran est scindé.
   Avec `SplitScreen=0` dans le `.ini`, SELECT met plutôt toute la caméra sur le compagnon.
 
+### Actions d'Ellie (manette 2)
+| Bouton | Action |
+|---|---|
+| Stick gauche | déplacer (A/Croix maintenu = mode chemin) |
+| Stick droit | caméra du compagnon (écran scindé ou caméra compagnon) |
+| X / Carré | sauter sur l'ennemi le plus proche (≤ 6 m) — utilise la logique de corps à corps du compagnon (combat engagé) |
+| B / Rond | ramasser les objets à ≤ 2,5 m d'Ellie et les donner à Joel |
+| RT / R2 | lancer une brique sur l'ennemi le plus proche (≤ 25 m), sinon devant elle |
+| RB / R1 | lancer une bouteille (pareil) |
+| SELECT / SHARE | écran scindé on/off |
+
 ## En cours
 - Lancer briques / bouteilles, ramasser des objets pour Joel, escalade.
 - Écran scindé : champ de vision élargi pour chaque moitié, séparation entre les deux vues.
