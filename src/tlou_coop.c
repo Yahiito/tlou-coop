@@ -102,7 +102,10 @@ static uintptr_t rc_callers[16]; static volatile LONG rc_callerCount[16];
 static volatile LONG g_camOnBuddy;       // toggled by pad 2 BACK/SHARE
 static volatile float g_camYaw;          // extra yaw of the companion camera (radians)
 static volatile LONG g_altFrames;        // every other frame rendered from the companion camera
-extern volatile LONG g_splitCompose, g_splitPhase;
+extern volatile LONG g_splitCompose, g_splitPhase, g_splitLive, g_splitLayout;
+LONG split_presents(void);
+void split_relayout(void);
+static volatile LONG g_splitLat = 0;     // presents between camera setup and display (measured)
 int split_install(void);
 void split_stats(LONG *calls, LONG *composed);
 static volatile LONG g_splitInstallReq;
@@ -522,9 +525,14 @@ static uint64_t hk_SetRenderCamera(unsigned idx, void *cam) {
     }
     if (idx == 0 && cam) { memcpy(g_rcMain, cam, 0x3d0); g_haveMain = 1; }
     if (idx == 1) InterlockedIncrement(&setrc_idx1);
-    static unsigned frameNo;
-    if (idx == 0) frameNo++;
-    if (idx == 0 && cam && g_altFrames && (frameNo & 1) && pos_fresh()) {   // experiment: every other frame from the companion
+    // which view this frame is: tied to the Present counter (+ the render latency in presents), so the compositor
+    // and the camera always agree, even after pauses or loading screens
+    static int view;
+    if (idx == 0) {
+        g_splitLive = g_altFrames && pos_fresh();
+        view = g_splitLive ? (int)((split_presents() + g_splitLat) & 1) : 0;
+    }
+    if (idx == 0 && cam && g_splitLive && view) {   // every other frame from the companion
         make_buddy_cam(cam, g_rcCopy);
         cam = g_rcCopy;
     } else if (idx == 0 && cam && g_camOnBuddy && pos_fresh() && !g_camForce) {
@@ -536,12 +544,12 @@ static uint64_t hk_SetRenderCamera(unsigned idx, void *cam) {
         cam = g_rcCopy1;
     }
     uint64_t r = setrc_tramp(idx, cam);
-    if (idx == 0 && cam && g_altFrames) {
+    if (idx == 0 && cam && g_splitLive) {
         // per-view history: the engine just copied the other view's camera into s_prevRenderCamera[0];
         // put back this view's own previous camera so motion vectors stay small
         static __attribute__((aligned(64))) uint8_t last[2][0x400];
         static int have[2];
-        int v = (frameNo & 1) ? 1 : 0;
+        int v = view;
         typedef void (*RcCopy_t)(void *dst, const void *src);
         RcCopy_t rccopy = (RcCopy_t)(g_base + 0x11D9410);
         if (have[v]) rccopy(g_base + 0x65821E0, last[v]);
@@ -894,6 +902,8 @@ static DWORD WINAPI cmd_thread(LPVOID p) {
             if (lx) g_splitInstallReq = 1; else g_splitCompose = 0;
             coop_log("split screen compose -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
         }
+        if (!strcmp(word, "LAT")) { g_splitLat = lx; coop_log("split latency -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
+        if (!strcmp(word, "LAYOUT")) { g_splitLayout = lx; split_relayout(); coop_log("split layout -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "PHASE")) { g_splitPhase = lx; coop_log("split phase -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "RSB")) {   // RSB <render-setting-name> <0|1>, e.g. RSB post:mblur-enable 0
             fseek(f, pos0, SEEK_SET);
@@ -1007,6 +1017,8 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID r) {
     int camh = hook_cam_target();
     g_devGitPush = GetPrivateProfileIntA("Coop", "DevGitPush", 0, ini);
     g_splitMode = GetPrivateProfileIntA("Coop", "SplitScreen", 0, ini);
+    g_splitLayout = GetPrivateProfileIntA("Coop", "SplitLayout", 1, ini);
+    g_splitLat = GetPrivateProfileIntA("Coop", "SplitLatency", 0, ini);
     g_camYawSpeed = ini_float("Coop", "CamYawSpeed", 2.5f, ini);
     int rch = GetPrivateProfileIntA("Coop", "RenderCamShift", 0, ini) ? hook_setrendercam() : 0;   // experimental, off by default
     coop_log("render camera hook=%s", rch ? "ok" : "MISSING (prologue mismatch)");

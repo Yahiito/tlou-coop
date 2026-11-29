@@ -15,6 +15,8 @@ pendant que la manette 1 joue Joel.
   **Stick droit** de la manette 2 = caméra du compagnon ; ses déplacements suivent sa caméra.
   Chaque vue tourne à environ la moitié des images/s du jeu ; l'anti-aliasing temporel et le DLSS sont coupés tant que l'écran est scindé.
   Avec `SplitScreen=0` dans le `.ini`, SELECT met plutôt toute la caméra sur le compagnon.
+  Chaque moitié montre l'image entière (interface et sous-titres visibles, bandes noires en haut et en bas) ; `SplitLayout=0` montre
+  plutôt le centre de l'image en pleine hauteur. Les menus, la pause et les chargements repassent automatiquement en plein écran.
 
 ### Actions d'Ellie (manette 2)
 | Bouton | Action |
@@ -29,7 +31,6 @@ pendant que la manette 1 joue Joel.
 
 ## En cours
 - Lancer briques / bouteilles, ramasser des objets pour Joel, escalade.
-- Écran scindé : champ de vision élargi pour chaque moitié, séparation entre les deux vues.
 
 ## Installation
 1. Installer le *Mod Loader for The Last of Us Part I* (Declan7, Nexus Mods), avec `LoadAsi=1`.

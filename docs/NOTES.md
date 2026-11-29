@@ -197,3 +197,12 @@
   Given to Joel like player-apply-pickup (0x19CB32C): owner = *(obj+0x5A8) → vtbl[0xD0](owner, handle(player)); inventory =
   *(player+0x31B8) → vtbl[0x1C0](inv, obj, 0, 0, 0, 0, 0). First test: 0 pickups within 2.5 m (nothing nearby) — giving untested.
 - Inventory: the game has one backpack UI (Joel, pad 1). The companion has no inventory in the game.
+
+## 2026-11-29 21:00 — cleaner split screen
+- Compositor now draws with a tiny shader (D3DCompile from d3dcompiler_47.dll, root sig = SRV table + 4 root constants + static
+  linear sampler): back buffer → copy texture → drawn scaled into its half of an RT texture → black divider (ClearRenderTargetView rect)
+  → copied back. Layout 1 = whole frame at half size, letterboxed (HUD/subtitles visible); layout 0 = centre crop.
+- The view of each frame is now derived from the Present counter at SetRenderCamera time: view = (presents + SplitLatency) & 1 and the
+  compositor shows present n in half (n & 1). SplitLatency 0 is correct on this PC (checked again after a pause).
+- "Live" flag: the plugin only alternates/composes while the companion position is fresh (Npc::Update running) → pause menu, menus and
+  loading screens are shown full screen, untouched (verified with the pause menu).
