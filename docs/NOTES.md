@@ -141,3 +141,14 @@
   In mode 2/3 the frame setup calls SetRenderCamera(1, screen-1 camera) — next: feed Ellie's camera there and find the compositing.
 - Crash found: hk_CamTarget read the companion through a stale pointer during a checkpoint load → removed (only with CamForceSwap) and
   positions are now checked (finite, fresh < 250 ms) before moving the camera.
+
+## 2026-11-29 — direct checkpoint load and split-screen experiments
+- `TASK <menu> <task>` command: calls the smoke-test `PlayTaskRaw` (RVA 0x1362748, "play-task %s %s"), which walks the dev menu path
+  `Tasks|Play Task|<menu>|<task>`. The retail game never allocates its state object (*(base+0x480AD68)); the plugin allocates a zeroed
+  4 KB block first. Menu names have no trailing "..." (e.g. `TASK outskirts out-downtown-tilted-building-approach`). Called from the
+  SetRenderCamera hook (runs every frame, even on menus; XInput is not polled when no pad is connected).
+- `GetCurrentRenderCamera` (0x1F0C444): in view mode 2 the engine picks s_primaryRenderCamera[frameNumber % 2] → the engine's split
+  screen alternates frames. Setting mode 2 + Ellie camera on screen 1 did not show screen 1 by itself (presentation unknown).
+- `ALT 1` experiment (every other frame from Ellie's camera on screen 0): works, but DLSS/TAA and motion blur mix both views → heavy
+  ghosting. A real split screen this way would need temporal effects off + a D3D12 Present hook compositing the two halves (30 fps each).
+- Deploy note: device_commit_files can send a stale copy if called right after writing the file — verify with md5 after staging back.

@@ -39,6 +39,9 @@ static const char *SKILL_NAMES[]     = { "HeelFollow", "Explore", "Melee", "Mour
 static const uint8_t RENDERCAM_PROLOGUE[15] = { 0x48,0x8b,0xc4, 0x48,0x89,0x58,0x08, 0x48,0x89,0x68,0x10, 0x48,0x89,0x70,0x18 };
 #define RVA_CAM_GET_TARGET         0x16B0AEC  // Character* CameraControl::GetTarget(cam, bool fallbackToPlayer): handle at cam+0x1A8
 #define RVA_CAM_TARGET_TYPEBIT     0x362F218  // u32 type-bit index the camera requires on its target
+#define RVA_PLAY_TASK_RAW 0x1362748   // smoke-test "play-task <menu> <task>" (navigates Tasks|Play Task|menu|task)
+static char g_taskCmd[256];
+static volatile LONG g_taskPending;
 #define RVA_SET_RENDER_CAMERA 0x1F0D9E0  // SetRenderCamera(screenIndex, RenderCamera*)
 #define RVA_RENDERCAM_UPDATE  0x1F0B070  // RenderCamera::UpdateMatrices(cam, Point* origin or NULL)
 static const uint8_t SETRC_PROLOGUE[15] = { 0x48,0x89,0x5c,0x24,0x08, 0x48,0x89,0x6c,0x24,0x10, 0x48,0x89,0x74,0x24,0x18 };
@@ -337,7 +340,7 @@ static __attribute__((aligned(64))) uint8_t g_rcCopy[0x400];
 static volatile LONG setrc_calls, setrc_moved;
 static void rot_y(float *v, float c, float s) { float x = v[0], z = v[2]; v[0] = x * c + z * s; v[2] = -x * s + z * c; }
 static __attribute__((aligned(64))) uint8_t g_rcMain[0x400], g_rcCopy1[0x400];
-static volatile LONG g_haveMain, g_splitCam, setrc_idx1;
+static volatile LONG g_haveMain, g_splitCam, setrc_idx1, g_altFrames;
 // build the companion's view from Joel's camera: same offset from the character, plus the player-2 yaw
 static void make_buddy_cam(const void *src, uint8_t *dst) {
     memcpy(dst, src, 0x3d0);
@@ -358,9 +361,23 @@ static int pos_fresh(void) {
 }
 static uint64_t hk_SetRenderCamera(unsigned idx, void *cam) {
     InterlockedIncrement(&setrc_calls);
+    if (idx == 0 && g_taskPending) {   // frame setup runs every frame, also on menus
+        g_taskPending = 0;
+        void **st = (void **)(g_base + 0x480AD68);   // smoke-test state, not allocated in the retail game
+        if (!*st) *st = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        uint8_t *dm = *(uint8_t **)(g_base + 0x475D678);   // dev menu
+        void *root = dm ? *(void **)(dm + 0xB0) : NULL;
+        coop_log("play task: %s (state %p, menu root %p)", g_taskCmd, *st, root);
+        if (*st && root) ((void (*)(const char *, int))(g_base + RVA_PLAY_TASK_RAW))(g_taskCmd, 0);
+    }
     if (idx == 0 && cam) { memcpy(g_rcMain, cam, 0x3d0); g_haveMain = 1; }
     if (idx == 1) InterlockedIncrement(&setrc_idx1);
-    if (idx == 0 && cam && g_camOnBuddy && pos_fresh() && !g_camForce) {
+    static unsigned frameNo;
+    if (idx == 0) frameNo++;
+    if (idx == 0 && cam && g_altFrames && (frameNo & 1) && pos_fresh()) {   // experiment: every other frame from the companion
+        make_buddy_cam(cam, g_rcCopy);
+        cam = g_rcCopy;
+    } else if (idx == 0 && cam && g_camOnBuddy && pos_fresh() && !g_camForce) {
         make_buddy_cam(cam, g_rcCopy);
         InterlockedIncrement(&setrc_moved);
         cam = g_rcCopy;
@@ -710,6 +727,7 @@ static DWORD WINAPI cmd_thread(LPVOID p) {
             } else coop_log("poke refused");
             fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
         }
+        if (!strcmp(word, "ALT")) { g_altFrames = lx; coop_log("alternate frames -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "SPLIT")) { g_splitCam = lx; coop_log("split camera -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "PUSH")) {   // developer helper: run tlou-coop-github\push-auto.bat (ini DevGitPush=1 only)
             fclose(f); f = fopen(path, "w"); if (f) fclose(f);
@@ -721,6 +739,15 @@ static DWORD WINAPI cmd_thread(LPVOID p) {
                 CloseHandle(pi.hThread); CloseHandle(pi.hProcess); coop_log("git push started");
             } else coop_log("git push: CreateProcess failed %lu", GetLastError());
             continue;
+        }
+        if (!strcmp(word, "TASK")) {   // TASK <menu> <task>, e.g. TASK outskirts out-downtown-tilted-building-approach
+            fseek(f, pos0, SEEK_SET);
+            char w2[16], menu[96], task[128];
+            if (fscanf(f, "%15s %95s %127s", w2, menu, task) == 3) {
+                snprintf(g_taskCmd, sizeof g_taskCmd, "play-task %s %s", menu, task);
+                g_taskPending = 1;
+            } else coop_log("TASK needs <menu> <task>");
+            fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
         }
         if (!strcmp(word, "DUMP")) { g_dumpReq = 1; fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "SCREEN")) {   // experiment: engine view mode (render settings +0), 1 = normal
