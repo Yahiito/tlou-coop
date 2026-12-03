@@ -206,3 +206,12 @@
   compositor shows present n in half (n & 1). SplitLatency 0 is correct on this PC (checked again after a pause).
 - "Live" flag: the plugin only alternates/composes while the companion position is fresh (Npc::Update running) → pause menu, menus and
   loading screens are shown full screen, untouched (verified with the pause menu).
+
+## 2026-12-03 — player 2 camera independent + auto path mode
+- Player 2 camera no longer follows Joel's camera: own yaw/pitch (right stick X/Y of pad 2), orbit at CamDistance behind the
+  companion, CamHeight above her feet. Built from a copy of Joel's render camera: basis rotated (pitch around the horizontal axis,
+  then yaw around world up, Rodrigues), position replaced, UpdateMatrices. Look sign of +0x330 checked against Joel's reticle look.
+  Initialised from Joel's look when split screen / companion camera turns on. Movement uses the player 2 yaw.
+- Stuck detection: stick pushed but < 0.25 m in 0.6 s → path mode (npc-move-to toward the stick direction) for 2 s, so she can use
+  the navigation the AI uses (shallow water etc.). Untested in the water spot yet.
+- Virtual pad: optional 7th value = right stick Y.

@@ -100,7 +100,11 @@ void *g_rcTramp;                         // used by the asm thunk
 static volatile LONG rc_calls, rc_shifted;
 static uintptr_t rc_callers[16]; static volatile LONG rc_callerCount[16];
 static volatile LONG g_camOnBuddy;       // toggled by pad 2 BACK/SHARE
-static volatile float g_camYaw;          // extra yaw of the companion camera (radians)
+static volatile float g_camYaw;          // (old) extra yaw of the companion camera, kept for the log
+static volatile float g_p2Yaw, g_p2Pitch; // player 2's own camera angles (world yaw = atan2(x, z), pitch up > 0)
+static float g_joelLook[2] = { 0, 1 };   // Joel's horizontal look direction (x, z) from the reticle
+static float g_p2Dist = 2.4f, g_p2Height = 1.30f, g_camPitchSpeed = 1.8f, g_p2InvertY = 0;
+static void p2cam_reset(void) { g_p2Yaw = atan2f(g_joelLook[0], g_joelLook[1]); g_p2Pitch = -0.18f; }
 static volatile LONG g_altFrames;        // every other frame rendered from the companion camera
 extern volatile LONG g_splitCompose, g_splitPhase, g_splitLive, g_splitLayout;
 LONG split_presents(void);
@@ -116,6 +120,7 @@ static volatile LONG g_splitOn;
 static void split_set(int on) {         // game thread
     g_splitOn = on;
     *(volatile uint8_t *)(g_base + RVA_TAA_ENABLE) = on ? 0 : 1;   // temporal AA mixes the two views
+    if (on) p2cam_reset();
     g_altFrames = on;
     if (on) g_splitInstallReq = 1; else g_splitCompose = 0;
     coop_log("split screen %s", on ? "ON" : "OFF");
@@ -316,6 +321,7 @@ static void buddy_actions(void *npc) {
         split_set(!g_splitOn);
     } else if ((b & 0x0020) && !(prevButtons & 0x0020)) {                       // BACK / SHARE: camera on companion
         g_camOnBuddy = !g_camOnBuddy;
+        if (g_camOnBuddy) p2cam_reset();
         uint32_t bit = *(uint32_t *)(g_base + RVA_CAM_TARGET_TYPEBIT);
         coop_log("camera on companion: %s (companion passes camera type check: %d)", g_camOnBuddy ? "ON" : "OFF", obj_has_typebit(npc, bit));
     }
@@ -324,8 +330,14 @@ static void buddy_actions(void *npc) {
         float dt = last.QuadPart ? (float)(now.QuadPart - last.QuadPart) / (float)g_qpf.QuadPart : 0.f;
         if (dt > 0.1f) dt = 0.1f;
         last = now;
-        float rx = P.Gamepad.sThumbRX / 32768.0f;
-        if (fabsf(rx) > g_deadzone) g_camYaw = g_camYaw - rx * g_camYawSpeed * dt;
+        float rx = P.Gamepad.sThumbRX / 32768.0f, ry = P.Gamepad.sThumbRY / 32768.0f;
+        if (fabsf(rx) > g_deadzone) g_p2Yaw = g_p2Yaw - rx * g_camYawSpeed * dt;
+        if (fabsf(ry) > g_deadzone) {
+            float p = g_p2Pitch + (g_p2InvertY ? -ry : ry) * g_camPitchSpeed * dt;
+            if (p > 0.95f) p = 0.95f;
+            if (p < -1.10f) p = -1.10f;
+            g_p2Pitch = p;
+        }
     }
     prevButtons = b; prevRT = rt;
 }
@@ -467,17 +479,42 @@ static volatile LONG setrc_calls, setrc_moved;
 static void rot_y(float *v, float c, float s) { float x = v[0], z = v[2]; v[0] = x * c + z * s; v[2] = -x * s + z * c; }
 static __attribute__((aligned(64))) uint8_t g_rcMain[0x400], g_rcCopy1[0x400];
 static volatile LONG g_haveMain, g_splitCam, setrc_idx1;
-// build the companion's view from Joel's camera: same offset from the character, plus the player-2 yaw
+// player 2's camera: its own yaw / pitch (right stick of pad 2), orbiting behind the companion's shoulders.
+// Built from a copy of Joel's render camera (projection, near/far...) with the orientation and position replaced.
+static void rot_axis(float *v, const float *k, float c, float s_) {   // Rodrigues, k unit
+    float kv[3] = { k[1]*v[2] - k[2]*v[1], k[2]*v[0] - k[0]*v[2], k[0]*v[1] - k[1]*v[0] };
+    float d = k[0]*v[0] + k[1]*v[1] + k[2]*v[2];
+    for (int i = 0; i < 3; i++) v[i] = v[i]*c + kv[i]*s_ + k[i]*d*(1 - c);
+}
 static void make_buddy_cam(const void *src, uint8_t *dst) {
     memcpy(dst, src, 0x3d0);
-    float c = cosf(g_camYaw), sn = sinf(g_camYaw);
+    float *b[3] = { (float *)(dst + 0x310), (float *)(dst + 0x320), (float *)(dst + 0x330) };
+    // which way +0x330 points relative to where Joel looks
+    float sg = (b[2][0] * g_joelLook[0] + b[2][2] * g_joelLook[1]) >= 0 ? 1.f : -1.f;
+    float L[3] = { sg * b[2][0], sg * b[2][1], sg * b[2][2] };
+    float yawJ = atan2f(L[0], L[2]);
+    float ly = L[1] > 1 ? 1 : (L[1] < -1 ? -1 : L[1]);
+    float pitchJ = asinf(ly);
+    // 1. pitch: rotate around the horizontal axis perpendicular to the look direction
+    float hl = sqrtf(L[0]*L[0] + L[2]*L[2]);
+    if (hl > 1e-4f) {
+        float A[3] = { L[2] / hl, 0, -L[0] / hl };
+        float dp = g_p2Pitch - pitchJ;
+        float t[3] = { L[0], L[1], L[2] };
+        rot_axis(t, A, cosf(dp), sinf(dp));
+        float want = g_p2Pitch, got = asinf(t[1] > 1 ? 1 : (t[1] < -1 ? -1 : t[1]));
+        if (fabsf(got - want) > 0.05f) dp = -dp;   // axis handedness: rotate the other way
+        float c = cosf(dp), sn = sinf(dp);
+        for (int i = 0; i < 3; i++) rot_axis(b[i], A, c, sn);
+    }
+    // 2. yaw around world up
+    float dy = g_p2Yaw - yawJ, c = cosf(dy), sn = sinf(dy);
+    for (int i = 0; i < 3; i++) rot_y(b[i], c, sn);
+    L[0] = sg * b[2][0]; L[1] = sg * b[2][1]; L[2] = sg * b[2][2];
     float *pos = (float *)(dst + 0x340);
-    float d[3] = { pos[0] - g_playerPos[0], pos[1] - g_playerPos[1], pos[2] - g_playerPos[2] };
-    rot_y(d, c, sn);
-    pos[0] = g_buddyPos[0] + d[0]; pos[1] = g_buddyPos[1] + d[1]; pos[2] = g_buddyPos[2] + d[2];
-    rot_y((float *)(dst + 0x310), c, sn);
-    rot_y((float *)(dst + 0x320), c, sn);
-    rot_y((float *)(dst + 0x330), c, sn);
+    pos[0] = g_buddyPos[0] - L[0] * g_p2Dist;
+    pos[1] = g_buddyPos[1] + g_p2Height - L[1] * g_p2Dist;
+    pos[2] = g_buddyPos[2] - L[2] * g_p2Dist;
     ((void (*)(void *, void *))(g_base + RVA_RENDERCAM_UPDATE))(dst, NULL);
 }
 static int pos_fresh(void) {
@@ -677,7 +714,8 @@ static int camera_basis(float *fwd, float *right) {
     float lf = sqrtf(fwd[0]*fwd[0] + fwd[2]*fwd[2]);
     if (lf < 1e-3f) return 0;
     fwd[0] /= lf; fwd[2] /= lf;
-    if ((g_camOnBuddy || g_altFrames) && g_setrcHooked) rot_y(fwd, cosf(g_camYaw), sinf(g_camYaw));
+    g_joelLook[0] = fwd[0]; g_joelLook[1] = fwd[2];
+    if ((g_camOnBuddy || g_altFrames) && g_setrcHooked) { fwd[0] = sinf(g_p2Yaw); fwd[2] = cosf(g_p2Yaw); }
     g_lastCam = player;
     right[0] = -fwd[2]; right[1] = 0; right[2] = fwd[0];   // y-up; sign checked at runtime (FlipX)
     return 1;
@@ -751,7 +789,21 @@ static void drive_buddy(void *npc) {
         if (n <= 5 || n % 40 == 0) coop_log("move-to #%ld target=(%.1f %.1f %.1f) ret=%llu", n, ppos[0], ppos[1], ppos[2], mret);
         return;
     }
-    if (P.Gamepad.wButtons & 0x1000) {            // A / Cross held: path mode (climb, jump, vault)
+    // stuck detection: the stick is pushed but she hardly moves (water, small obstacles the direct move refuses)
+    // -> use the game's path-finding for a moment, like her AI does
+    static LARGE_INTEGER lastCheck, autoPathUntil; static float lastPos[3];
+    const float *bp = (const float *)((uint8_t *)npc + 0x1B0);
+    if (!lastCheck.QuadPart || (now.QuadPart - lastCheck.QuadPart) > g_qpf.QuadPart * 3 / 2) {   // (re)start the window
+        lastCheck = now; memcpy(lastPos, bp, sizeof lastPos);
+    } else if ((now.QuadPart - lastCheck.QuadPart) * 1000 / g_qpf.QuadPart >= 600) {
+        float dx = bp[0] - lastPos[0], dz = bp[2] - lastPos[2];
+        if (dx * dx + dz * dz < 0.25f * 0.25f && now.QuadPart > autoPathUntil.QuadPart) {
+            autoPathUntil.QuadPart = now.QuadPart + g_qpf.QuadPart * 2;
+            coop_log("companion stuck: path mode for 2 s");
+        }
+        lastCheck = now; memcpy(lastPos, bp, sizeof lastPos);
+    }
+    if ((P.Gamepad.wButtons & 0x1000) || now.QuadPart < autoPathUntil.QuadPart) {   // A / Cross held or stuck: path mode
         static LARGE_INTEGER lastPath;
         if ((now.QuadPart - lastPath.QuadPart) * 1000 / g_qpf.QuadPart < 250) return;
         lastPath = now;
@@ -944,12 +996,12 @@ static DWORD WINAPI cmd_thread(LPVOID p) {
             fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue;
         }
         fseek(f, pos0, SEEK_SET);
-        int rx = 0;
-        int n = fscanf(f, "%d %d %d %d %d %d", &lx, &ly, &btn, &rt, &ms, &rx);   // optional 6th value: right stick X
+        int rx = 0, ry = 0;
+        int n = fscanf(f, "%d %d %d %d %d %d %d", &lx, &ly, &btn, &rt, &ms, &rx, &ry);   // optional: right stick X, Y
         fclose(f);
         if (n >= 5 && ms > 0) {
             XSTATE v; memset(&v, 0, sizeof v);
-            v.Gamepad.sThumbLX = (SHORT)lx; v.Gamepad.sThumbLY = (SHORT)ly; v.Gamepad.wButtons = (WORD)btn; v.Gamepad.bRightTrigger = (BYTE)rt; v.Gamepad.sThumbRX = (SHORT)rx;
+            v.Gamepad.sThumbLX = (SHORT)lx; v.Gamepad.sThumbLY = (SHORT)ly; v.Gamepad.wButtons = (WORD)btn; v.Gamepad.bRightTrigger = (BYTE)rt; v.Gamepad.sThumbRX = (SHORT)rx; v.Gamepad.sThumbRY = (SHORT)ry;
             vpad = v;
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
             vpadUntil = now.QuadPart + (LONGLONG)ms * g_qpf.QuadPart / 1000;
@@ -1020,6 +1072,10 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID r) {
     g_splitLayout = GetPrivateProfileIntA("Coop", "SplitLayout", 1, ini);
     g_splitLat = GetPrivateProfileIntA("Coop", "SplitLatency", 0, ini);
     g_camYawSpeed = ini_float("Coop", "CamYawSpeed", 2.5f, ini);
+    g_camPitchSpeed = ini_float("Coop", "CamPitchSpeed", 1.8f, ini);
+    g_p2InvertY = (float)GetPrivateProfileIntA("Coop", "CamInvertY", 0, ini);
+    g_p2Dist = ini_float("Coop", "CamDistance", 2.4f, ini);
+    g_p2Height = ini_float("Coop", "CamHeight", 1.30f, ini);
     int rch = GetPrivateProfileIntA("Coop", "RenderCamShift", 0, ini) ? hook_setrendercam() : 0;   // experimental, off by default
     coop_log("render camera hook=%s", rch ? "ok" : "MISSING (prologue mismatch)");
     coop_log("camera target hook=%s", camh ? "ok" : "MISSING (prologue mismatch)");
