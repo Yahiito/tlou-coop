@@ -102,7 +102,17 @@ static uintptr_t rc_callers[16]; static volatile LONG rc_callerCount[16];
 static volatile LONG g_camOnBuddy;       // toggled by pad 2 BACK/SHARE
 static volatile float g_camYaw;          // (old) extra yaw of the companion camera, kept for the log
 static volatile float g_p2Yaw, g_p2Pitch; // player 2's own camera angles (world yaw = atan2(x, z), pitch up > 0)
-static float g_joelLook[2] = { 0, 1 };   // Joel's horizontal look direction (x, z) from the reticle
+static float g_joelLook[2] = { 0, 1 };   // Joel's horizontal look direction (x, z)
+static float g_lookSign = 1.f;           // +1 if the render camera's +0x330 vector is the look direction, else -1
+// Joel's camera sits behind him: the look direction is the one that points from the camera towards Joel
+static void measure_joel_look(const uint8_t *cam) {
+    const float *b2 = (const float *)(cam + 0x330), *cp = (const float *)(cam + 0x340);
+    float tx = g_playerPos[0] - cp[0], tz = g_playerPos[2] - cp[2];
+    if (tx * tx + tz * tz < 0.04f) return;
+    g_lookSign = (b2[0] * tx + b2[2] * tz) >= 0 ? 1.f : -1.f;
+    float lx = g_lookSign * b2[0], lz = g_lookSign * b2[2], l = sqrtf(lx * lx + lz * lz);
+    if (l > 1e-3f) { g_joelLook[0] = lx / l; g_joelLook[1] = lz / l; }
+}
 static float g_p2Dist = 2.4f, g_p2Height = 1.30f, g_camPitchSpeed = 1.8f, g_p2InvertY = 0;
 static void p2cam_reset(void) { g_p2Yaw = atan2f(g_joelLook[0], g_joelLook[1]); g_p2Pitch = -0.18f; }
 static volatile LONG g_altFrames;        // every other frame rendered from the companion camera
@@ -489,8 +499,7 @@ static void rot_axis(float *v, const float *k, float c, float s_) {   // Rodrigu
 static void make_buddy_cam(const void *src, uint8_t *dst) {
     memcpy(dst, src, 0x3d0);
     float *b[3] = { (float *)(dst + 0x310), (float *)(dst + 0x320), (float *)(dst + 0x330) };
-    // which way +0x330 points relative to where Joel looks
-    float sg = (b[2][0] * g_joelLook[0] + b[2][2] * g_joelLook[1]) >= 0 ? 1.f : -1.f;
+    float sg = g_lookSign;   // which way +0x330 points (measured on Joel's camera)
     float L[3] = { sg * b[2][0], sg * b[2][1], sg * b[2][2] };
     float yawJ = atan2f(L[0], L[2]);
     float ly = L[1] > 1 ? 1 : (L[1] < -1 ? -1 : L[1]);
@@ -560,7 +569,7 @@ static uint64_t hk_SetRenderCamera(unsigned idx, void *cam) {
         coop_log("play task: %s (state %p, menu root %p)", g_taskCmd, *st, root);
         if (*st && root) ((void (*)(const char *, int))(g_base + RVA_PLAY_TASK_RAW))(g_taskCmd, 0);
     }
-    if (idx == 0 && cam) { memcpy(g_rcMain, cam, 0x3d0); g_haveMain = 1; }
+    if (idx == 0 && cam) { memcpy(g_rcMain, cam, 0x3d0); g_haveMain = 1; if (g_posValid) measure_joel_look(cam); }
     if (idx == 1) InterlockedIncrement(&setrc_idx1);
     // which view this frame is: tied to the Present counter (+ the render latency in presents), so the compositor
     // and the camera always agree, even after pauses or loading screens
@@ -714,7 +723,6 @@ static int camera_basis(float *fwd, float *right) {
     float lf = sqrtf(fwd[0]*fwd[0] + fwd[2]*fwd[2]);
     if (lf < 1e-3f) return 0;
     fwd[0] /= lf; fwd[2] /= lf;
-    g_joelLook[0] = fwd[0]; g_joelLook[1] = fwd[2];
     if ((g_camOnBuddy || g_altFrames) && g_setrcHooked) { fwd[0] = sinf(g_p2Yaw); fwd[2] = cosf(g_p2Yaw); }
     g_lastCam = player;
     right[0] = -fwd[2]; right[1] = 0; right[2] = fwd[0];   // y-up; sign checked at runtime (FlipX)
