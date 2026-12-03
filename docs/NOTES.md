@@ -215,3 +215,6 @@
 - Stuck detection: stick pushed but < 0.25 m in 0.6 s → path mode (npc-move-to toward the stick direction) for 2 s, so she can use
   the navigation the AI uses (shallow water etc.). Untested in the water spot yet.
 - Virtual pad: optional 7th value = right stick Y.
+- 2026-12-03 water test (Tess, outskirts fence/basketball court with shallow water): stuck detection fires (path mode for 2 s, 3x) but npc-move-to does not take her through the water either; the companion's own route refuses that water. Owner confirmed: "elle traverse pas".
+- Next: Y / Triangle = rejoin Joel via npc-teleport-to (native table: fn RVA 0x1544EFC, argc 2: npc symbol, target parsed by 0x242ABC4 = same BoundFrame form as npc-move-to; calls npc vtable +0x1378(npc, bf, 1, 1, 1)). Built in, NOT yet deployed/tested. Other teleport natives: npc-teleport 0x1544CD8, disable-buddy-teleport 0x15219FC.
+- Throws at a point (no enemy) return 0: the game only runs companion throws in combat.

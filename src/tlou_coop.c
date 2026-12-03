@@ -29,6 +29,7 @@ static const char *SKILL_NAMES[]     = { "HeelFollow", "Explore", "Melee", "Mour
 #define RVA_NATIVE_MOVE_IN_DIR     0x1539228  // native npc-move-in-direction
 #define RVA_NATIVE_NPC_STOP        0x1543C94  // native npc-stop (npc)
 #define RVA_NATIVE_NPC_MOVE_TO     0x1539AB0  // native npc-move-to (npc, BoundFrame*, int speed, ...) -> path-following, uses climb/jump action packs
+#define RVA_NATIVE_NPC_TELEPORT_TO 0x1544EFC  // native npc-teleport-to (npc, BoundFrame*) -> vtable +0x1378(npc, bf, 1, 1, 1)
 #define RVA_NATIVE_MOVE_TO         0x1539AB0  // native npc-move-to (npc, BoundFrame*, int motion, int, symbol, bool, bool, symbol)
 #define RVA_NATIVE_BUDDY_THROW_AT  0x1529D40  // native npc-buddy-request-throw-at-point (npc, point*, item symbol, float 10..30, bool)
 #define RVA_NPC_UPDATE             0x1413CB4  // void Npc::Update(Npc *this): runs every frame for every NPC
@@ -312,6 +313,24 @@ static void buddy_throw(void *npc, const char *item) {
     coop_log("throw %s at (%.1f %.1f %.1f) ret=%llu", item, target[0], target[1], target[2], ret);
 }
 
+static int pos_fresh(void);
+// Y / Triangle: bring the companion next to Joel (water and spots her path-finding refuses).
+// Untested: npc-teleport-to with a copy of her own BoundFrame moved to 1 m behind Joel.
+static void buddy_rejoin_joel(void *npc) {
+    if (!pos_fresh()) { coop_log("rejoin: positions not fresh, skipped"); return; }
+    static __attribute__((aligned(16))) uint8_t bf[0x50];
+    memcpy(bf, (uint8_t *)npc + 0x180, sizeof bf);
+    if (*(uint32_t *)bf != 0x7fccccccu) { coop_log("rejoin: unexpected BoundFrame layout, skipped"); return; }
+    float *tp = (float *)(bf + 0x30);
+    tp[0] = g_playerPos[0] - g_joelLook[0] * 1.0f;
+    tp[1] = g_playerPos[1];
+    tp[2] = g_playerPos[2] - g_joelLook[1] * 1.0f;
+    if (!isfinite(tp[0]) || !isfinite(tp[1]) || !isfinite(tp[2])) return;
+    uint64_t argv[2] = { g_buddySid, (uint64_t)(uintptr_t)bf }, ret = 0;
+    ((Native_t)(g_base + RVA_NATIVE_NPC_TELEPORT_TO))(&ret, 2, argv, NULL);
+    coop_log("rejoin: teleport-to (%.1f %.1f %.1f) ret=%llu", tp[0], tp[1], tp[2], ret);
+}
+
 static void buddy_actions(void *npc) {
     static WORD prevButtons; static BYTE prevRT;
     XSTATE P; if (!pad2_get(&P)) return;
@@ -319,6 +338,7 @@ static void buddy_actions(void *npc) {
     if (rt > 160 && prevRT <= 160) buddy_throw(npc, g_throwRT);
     if ((b & 0x0200) && !(prevButtons & 0x0200)) buddy_throw(npc, g_throwRB);   // RB / R1
     if ((b & 0x2000) && !(prevButtons & 0x2000)) buddy_pickup_for_player(npc);   // B / Circle: pick up nearby items for Joel
+    if ((b & 0x8000) && !(prevButtons & 0x8000)) buddy_rejoin_joel(npc);         // Y / Triangle: rejoin Joel
     if ((b & 0x4000) && !(prevButtons & 0x4000)) {                              // X / Square: jump on the nearest enemy
         NpcSeen *en = nearest_enemy(npc, 6.0f);
         if (en) {
