@@ -21,8 +21,9 @@ void coop_log(const char *fmt, ...);
 
 volatile LONG g_splitCompose;      // compositor enabled (split screen on)
 volatile LONG g_splitLive;         // the plugin is alternating cameras this frame (not paused / loading)
+volatile LONG g_splitD;            // Present count minus prepared-frame count (measured in tlou_coop.c)
 volatile LONG g_splitPhase;        // swap the halves if the presented frame parity is off by one
-volatile LONG g_splitLayout = 1;   // 1 = whole frame letterboxed, 0 = centre crop
+volatile LONG g_splitLayout = 0;   // 0 = full-height halves (centre of a wider frame), 1 = whole frame letterboxed
 static volatile LONG present_calls, present_composed;
 LONG split_presents(void) { return present_calls; }
 void split_stats(LONG *calls, LONG *composed) { *calls = present_calls; *composed = present_composed; }
@@ -198,6 +199,7 @@ static int setup(IDXGISwapChain *sc, ID3D12Resource *bb) {
 static void compose(IDXGISwapChain *sc) {
     LONG n = InterlockedIncrement(&present_calls);
     if (!g_splitCompose || !g_splitLive) return;
+    { static int t; if (!t) { t = 1; coop_log("frame sync: Present thread %lu", GetCurrentThreadId()); } }
     IDXGISwapChain3 *sc3 = NULL;
     if (FAILED(IDXGISwapChain_QueryInterface(sc, &IID_IDXGISwapChain3, (void **)&sc3)) || !sc3) return;
     UINT bi = IDXGISwapChain3_GetCurrentBackBufferIndex(sc3);
@@ -215,7 +217,7 @@ static void compose(IDXGISwapChain *sc) {
     ID3D12CommandAllocator_Reset(alloc[k]);
     ID3D12GraphicsCommandList_Reset(list, alloc[k], NULL);
 
-    int view = (int)((n + g_splitPhase) & 1);    // 0 = Joel (left), 1 = companion (right)
+    int view = (int)((n - g_splitD + g_splitPhase) & 1);    // 0 = Joel (left), 1 = companion (right)
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtvHeap);
 
     // 1. back buffer -> cur
