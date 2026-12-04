@@ -577,16 +577,16 @@ static void sl_install(void) {
 }
 // --- wider field of view in split screen (each half shows the centre of a full frame)
 // RenderCamera+0x350..0x35C feed the projection (RenderCamera::UpdateMatrices -> 0x1F0B500). The field that is
-// the vertical FOV is found at runtime (radians 0.35..2.2, not the aspect ratio) or forced with FOVOFF.
-static float g_splitFov = 1.30f;        // ini SplitFov (x100), command FOV n
+// the vertical FOV (radians) is +0x354; FOVOFF forces another field.
+static float g_splitFov = 1.70f;        // ini SplitFov (x100), command FOV n
 static int g_fovOff = -1;               // -1 = auto
 static int fov_field(const uint8_t *cam) {
     if (g_fovOff >= 0) return g_fovOff;
     static int logged;
     const float *f = (const float *)(cam + 0x350);
     if (logged < 3) { logged++; coop_log("camera 0x350..0x35C = %.4f %.4f %.4f %.4f", f[0], f[1], f[2], f[3]); }
-    for (int i = 0; i < 4; i++) if (f[i] > 0.35f && f[i] < 2.2f && fabsf(f[i] - 1.7778f) > 0.05f && fabsf(f[i] - 2.3704f) > 0.05f) return 0x350 + i * 4;
-    return 0;
+    // measured 05/12: 0x350 = 1/aspect (0.5625), 0x354 = vertical FOV in radians (1.3032), 0x358 = near, 0x35C = far
+    return (f[1] > 0.2f && f[1] < 2.6f) ? 0x354 : 0;
 }
 static void widen_fov(uint8_t *cam) {
     if (g_splitFov == 1.0f) return;
@@ -1149,7 +1149,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID r) {
     g_splitMode = GetPrivateProfileIntA("Coop", "SplitScreen", 0, ini);
     g_splitLayout = GetPrivateProfileIntA("Coop", "SplitLayout", 0, ini);
     g_splitLat = GetPrivateProfileIntA("Coop", "SplitLatency", 0, ini);
-    g_splitFov = GetPrivateProfileIntA("Coop", "SplitFov", 130, ini) / 100.0f;
+    g_splitFov = GetPrivateProfileIntA("Coop", "SplitFov", 170, ini) / 100.0f;
     g_camYawSpeed = ini_float("Coop", "CamYawSpeed", 2.5f, ini);
     g_camPitchSpeed = ini_float("Coop", "CamPitchSpeed", 1.8f, ini);
     g_p2InvertY = (float)GetPrivateProfileIntA("Coop", "CamInvertY", 0, ini);
