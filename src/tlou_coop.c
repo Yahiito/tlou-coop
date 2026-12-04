@@ -116,7 +116,7 @@ static void measure_joel_look(const uint8_t *cam) {
 static float g_p2Dist = 2.4f, g_p2Height = 1.30f, g_camPitchSpeed = 1.8f, g_p2InvertY = 0;
 static void p2cam_reset(void) { g_p2Yaw = atan2f(g_joelLook[0], g_joelLook[1]); g_p2Pitch = -0.18f; }
 static volatile LONG g_altFrames;        // every other frame rendered from the companion camera
-extern volatile LONG g_splitCompose, g_splitPhase, g_splitLive, g_splitLayout;
+extern volatile LONG g_splitCompose, g_splitPhase, g_splitLive, g_splitLayout, g_splitD;
 LONG split_presents(void);
 void split_relayout(void);
 static volatile LONG g_splitLat = 0;     // presents between camera setup and display (measured)
@@ -575,6 +575,29 @@ static void sl_install(void) {
     void **pp = (void **)(g_base + RVA_SL_SETCONSTANTS_PTR);
     if (*pp && *pp != (void *)sl_wrap) { sl_orig = (SlSetConstants_t)*pp; *pp = (void *)sl_wrap; coop_log("slSetConstants wrapped (orig %p)", sl_orig); }
 }
+// --- wider field of view in split screen (each half shows the centre of a full frame)
+// RenderCamera+0x350..0x35C feed the projection (RenderCamera::UpdateMatrices -> 0x1F0B500). The field that is
+// the vertical FOV is found at runtime (radians 0.35..2.2, not the aspect ratio) or forced with FOVOFF.
+static float g_splitFov = 1.30f;        // ini SplitFov (x100), command FOV n
+static int g_fovOff = -1;               // -1 = auto
+static int fov_field(const uint8_t *cam) {
+    if (g_fovOff >= 0) return g_fovOff;
+    static int logged;
+    const float *f = (const float *)(cam + 0x350);
+    if (logged < 3) { logged++; coop_log("camera 0x350..0x35C = %.4f %.4f %.4f %.4f", f[0], f[1], f[2], f[3]); }
+    for (int i = 0; i < 4; i++) if (f[i] > 0.35f && f[i] < 2.2f && fabsf(f[i] - 1.7778f) > 0.05f && fabsf(f[i] - 2.3704f) > 0.05f) return 0x350 + i * 4;
+    return 0;
+}
+static void widen_fov(uint8_t *cam) {
+    if (g_splitFov == 1.0f) return;
+    int off = fov_field(cam); if (!off) return;
+    float *v = (float *)(cam + off);
+    float t = tanf(*v * 0.5f) * g_splitFov;           // widen the half-angle tangent
+    *v = 2.0f * atanf(t);
+    ((void (*)(void *, void *))(g_base + RVA_RENDERCAM_UPDATE))(cam, NULL);
+}
+static __attribute__((aligned(64))) uint8_t g_rcJoel[0x400];
+static volatile LONG g_syncDup, g_syncSkip;
 static uint64_t hk_SetRenderCamera(unsigned idx, void *cam) {
     InterlockedIncrement(&setrc_calls);
     if (idx == 0) sl_install();
@@ -599,12 +622,33 @@ static uint64_t hk_SetRenderCamera(unsigned idx, void *cam) {
     // and the camera always agree, even after pauses or loading screens
     static int view;
     if (idx == 0) {
+        // frame sync diagnostics: how often two frames are prepared between two Presents, or none
+        static LONG lastC; static int tidLogged; LONG c = split_presents();
+        if (g_splitLive) { if (c == lastC) InterlockedIncrement(&g_syncDup); else if (c > lastC + 1) InterlockedAdd(&g_syncSkip, c - lastC - 1); }
+        lastC = c;
+        if (!tidLogged && g_splitLive) { tidLogged = 1; coop_log("frame sync: SetRenderCamera thread %lu", GetCurrentThreadId()); }
         g_splitLive = g_altFrames && pos_fresh();
-        view = g_splitLive ? (int)((split_presents() + g_splitLat) & 1) : 0;
+        // strict alternation per prepared frame (k); the compositor finds which frame it is showing from the
+        // usual gap d between the Present counter and k (most frequent value of the last 32 frames), so a
+        // late or early Present no longer sends a frame to the wrong half
+        static LONG k, ring[32]; static int ri;
+        k++;
+        ring[ri++ & 31] = c - k;
+        { LONG best = ring[0]; int bestN = 0;
+          for (int i = 0; i < 32; i++) { int nn = 0; for (int j = 0; j < 32; j++) nn += ring[j] == ring[i]; if (nn > bestN) { bestN = nn; best = ring[i]; } }
+          if (best != g_splitD - g_splitLat) { static int nlog; if (nlog++ < 40) coop_log("frame sync: gap now %ld (seen %d/32)", best, bestN); }
+          g_splitD = best + g_splitLat; }
+        view = g_splitLive ? (int)(k & 1) : 0;
     }
     if (idx == 0 && cam && g_splitLive && view) {   // every other frame from the companion
         make_buddy_cam(cam, g_rcCopy);
+        if (!g_splitLayout) widen_fov(g_rcCopy);
         cam = g_rcCopy;
+    } else if (idx == 0 && cam && g_splitLive && !g_splitLayout && g_splitFov != 1.0f) {   // Joel's frame, wider
+        typedef void (*RcCopy_t)(void *dst, const void *src);
+        ((RcCopy_t)(g_base + 0x11D9410))(g_rcJoel, cam);
+        widen_fov(g_rcJoel);
+        cam = g_rcJoel;
     } else if (idx == 0 && cam && g_camOnBuddy && pos_fresh() && !g_camForce) {
         make_buddy_cam(cam, g_rcCopy);
         InterlockedIncrement(&setrc_moved);
@@ -944,7 +988,7 @@ static DWORD WINAPI report_thread(LPVOID p) {
         {
             char rcs[512]; int q = 0; rcs[0] = 0;
             for (int i = 0; i < 16 && rc_callers[i]; i++) q += snprintf(rcs + q, sizeof rcs - q, " %llx:%ld", (unsigned long long)rc_callers[i], rc_callerCount[i]);
-            { LONG pc, pcc; split_stats(&pc, &pcc); coop_log("present calls=%ld composed=%ld", pc, pcc); }
+            { LONG pc, pcc; split_stats(&pc, &pcc); coop_log("present calls=%ld composed=%ld | frame sync: 2 frames between presents=%ld, presents without a new frame=%ld", pc, pcc, g_syncDup, g_syncSkip); }
             coop_log("render cam: sl calls=%ld resets=%ld | setrc calls=%ld idx1=%ld split=%ld moved=%ld yaw=%.2f | calls=%ld shifted=%ld view mode=%d callers:%s", sl_calls, sl_resets, setrc_calls, setrc_idx1, g_splitCam, setrc_moved, g_camYaw, rc_calls, rc_shifted, *(volatile int *)(g_base + RVA_RENDER_VIEW_MODE), rcs);
         }
         if (xi_direct) for (DWORD u = 0; u < 4; u++) {
@@ -988,6 +1032,8 @@ static DWORD WINAPI cmd_thread(LPVOID p) {
         }
         if (!strcmp(word, "LAT")) { g_splitLat = lx; coop_log("split latency -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "LAYOUT")) { g_splitLayout = lx; split_relayout(); coop_log("split layout -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
+        if (!strcmp(word, "FOV")) { g_splitFov = lx / 100.0f; coop_log("split FOV x%.2f", g_splitFov); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
+        if (!strcmp(word, "FOVOFF")) { g_fovOff = lx; coop_log("FOV field -> %#x", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "PHASE")) { g_splitPhase = lx; coop_log("split phase -> %d", lx); fclose(f); f = fopen(path, "w"); if (f) fclose(f); continue; }
         if (!strcmp(word, "RSB")) {   // RSB <render-setting-name> <0|1>, e.g. RSB post:mblur-enable 0
             fseek(f, pos0, SEEK_SET);
@@ -1101,8 +1147,9 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID r) {
     int camh = hook_cam_target();
     g_devGitPush = GetPrivateProfileIntA("Coop", "DevGitPush", 0, ini);
     g_splitMode = GetPrivateProfileIntA("Coop", "SplitScreen", 0, ini);
-    g_splitLayout = GetPrivateProfileIntA("Coop", "SplitLayout", 1, ini);
+    g_splitLayout = GetPrivateProfileIntA("Coop", "SplitLayout", 0, ini);
     g_splitLat = GetPrivateProfileIntA("Coop", "SplitLatency", 0, ini);
+    g_splitFov = GetPrivateProfileIntA("Coop", "SplitFov", 130, ini) / 100.0f;
     g_camYawSpeed = ini_float("Coop", "CamYawSpeed", 2.5f, ini);
     g_camPitchSpeed = ini_float("Coop", "CamPitchSpeed", 1.8f, ini);
     g_p2InvertY = (float)GetPrivateProfileIntA("Coop", "CamInvertY", 0, ini);
