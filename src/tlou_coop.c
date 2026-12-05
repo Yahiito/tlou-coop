@@ -176,8 +176,7 @@ static uint64_t sid64(const char *s);
 static char g_disableList[256] = "follow,explore,lead,wander,heel";
 static void *g_maskFor;          // buddy pointer the mask was built for
 static uint64_t g_disableMask;   // skill bits to clear on the buddy every frame
-static uint64_t g_actionMask;    // her combat skills (close range, buddy combat, throw): off, except for a moment after an X / RT / RB press
-static LONGLONG g_actionUntil;   // QPC time until which the action skills stay on
+static uint64_t g_actionMask;    // her combat skills (close range, buddy combat, throw): off, on only while Triangle is held (AI mode)
 
 static int name_matches_list(const char *name) {
     char lname[96]; int i = 0;
@@ -221,27 +220,16 @@ static void suppress_buddy_ai(void *npc) {
     if (!en || !(g_disableMask | g_actionMask)) return;
     uint64_t *bits = (uint64_t *)((uint8_t *)en + 8);
     if (npc != g_origFor) { g_origFor = npc; g_origBits = *bits & g_disableMask; if (!g_origBits) g_origBits = g_disableMask; }
-    LARGE_INTEGER t; QueryPerformanceCounter(&t);
-    if (t.QuadPart < g_actionUntil) *bits = (*bits & ~g_disableMask) | g_actionMask;   // she may fight / throw now
-    else *bits &= ~(g_disableMask | g_actionMask);
+    *bits &= ~(g_disableMask | g_actionMask);
 }
 // Y / Triangle: give the companion back to her own follow AI (she walks to Joel the game's way,
 // water and scripted passages included) until player 2 touches the left stick again.
 static volatile int g_aiFollow;
-static LONGLONG g_aiFollowAt;   // when Triangle turned it on: the stick is ignored for a moment (a resting stick or drift cancelled it at once)
 static void restore_buddy_ai(void *npc) {
     void *en = *(void **)((uint8_t *)npc + 0x3110);
-    if (en && npc == g_origFor) *(uint64_t *)((uint8_t *)en + 8) |= g_origBits;
+    if (en && npc == g_origFor) *(uint64_t *)((uint8_t *)en + 8) |= g_origBits | g_actionMask;
 }
-static void ai_follow_tick(void *npc, int *keep) {
-    XSTATE P; *keep = 1;
-    if (!pad2_get(&P)) return;
-    float x = P.Gamepad.sThumbLX / 32767.0f, y = P.Gamepad.sThumbLY / 32767.0f;
-    LARGE_INTEGER t; QueryPerformanceCounter(&t);
-    float need = g_deadzone > 0.5f ? g_deadzone : 0.5f;   // a clear push, not drift
-    if (t.QuadPart - g_aiFollowAt > g_qpf.QuadPart / 2 && sqrtf(x * x + y * y) >= need) { g_aiFollow = 0; *keep = 0; coop_log("AI follow off: player 2 took the stick back"); return; }
-    restore_buddy_ai(npc);
-}
+static void ai_follow_tick(void *npc, int *keep) { *keep = 1; restore_buddy_ai(npc); }
 
 // --- every NPC seen by Npc::Update this second (game thread only)
 #define MAXNPC 96
@@ -343,7 +331,6 @@ static NpcSeen *aimed_enemy(void *buddy, float maxDist) {
     return best;
 }
 static void buddy_throw(void *npc, const char *item) {
-    { LARGE_INTEGER t; QueryPerformanceCounter(&t); g_actionUntil = t.QuadPart + g_qpf.QuadPart * 4; }   // her throw skill runs it
     int *bag = item == g_throwRT ? &g_bagRT : &g_bagRB;
     if (g_bagMax > 0 && *bag <= 0) { coop_log("throw %s: bag empty", item); return; }
     // LT / L2 held: throw where player 2's camera looks, else at the nearest enemy
@@ -386,13 +373,13 @@ static void buddy_actions(void *npc) {
         crouched = !crouched;
         coop_log("crouch %s (demeanor %s, previous %016llx) ret=%llu", crouched ? "ON" : "off", crouched ? g_crouchDem : "previous", (unsigned long long)before, (unsigned long long)ret);
     }
-    if ((b & 0x8000) && !(prevButtons & 0x8000)) {                              // Y / Triangle: her AI walks to Joel
-        g_aiFollow = !g_aiFollow;
-        if (g_aiFollow) { LARGE_INTEGER t; QueryPerformanceCounter(&t); g_aiFollowAt = t.QuadPart; restore_buddy_ai(npc); }
-        coop_log("AI follow %s (Triangle)", g_aiFollow ? "ON: she walks to Joel" : "off");
+    {   // Y / Triangle held 2 s: her own AI (follow + combat) runs while it stays held; released = no AI at all
+        static LONGLONG heldSince; LARGE_INTEGER t; QueryPerformanceCounter(&t);
+        if (!(b & 0x8000)) heldSince = 0; else if (!heldSince) heldSince = t.QuadPart;
+        int on = heldSince && t.QuadPart - heldSince >= g_qpf.QuadPart * 2;
+        if (on != g_aiFollow) { g_aiFollow = on; if (on) restore_buddy_ai(npc); coop_log("AI %s (Triangle %s)", on ? "ON" : "off", on ? "held 2 s" : "released"); }
     }
     if ((b & 0x4000) && !(prevButtons & 0x4000)) {                              // X / Square: jump on the nearest enemy
-        { LARGE_INTEGER t; QueryPerformanceCounter(&t); g_actionUntil = t.QuadPart + g_qpf.QuadPart * 4; }   // her melee skills run it
         NpcSeen *en = nearest_enemy(npc, 6.0f);
         if (en) {
             uint64_t argv[2] = { g_buddySid, en->sid }, ret = 0;
