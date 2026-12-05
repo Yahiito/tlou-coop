@@ -21,6 +21,7 @@ void coop_log(const char *fmt, ...);
 
 volatile LONG g_splitCompose;      // compositor enabled (split screen on)
 volatile LONG g_splitLive;         // the plugin is alternating cameras this frame (not paused / loading)
+volatile LONG g_p2Aim;            // set by tlou_coop.c while pad 2 holds LT / L2
 volatile LONG g_splitD;            // Present count minus prepared-frame count (measured in tlou_coop.c)
 volatile LONG g_splitPhase;        // swap the halves if the presented frame parity is off by one
 volatile LONG g_splitLayout = 0;   // 0 = full-height halves (centre of a wider frame), 1 = whole frame letterboxed
@@ -256,6 +257,12 @@ static void compose(IDXGISwapChain *sc) {
     LONG bar = compW / 400 + 2;
     D3D12_RECT div = { (LONG)halfW - bar, 0, (LONG)halfW + bar, (LONG)compH };
     ID3D12GraphicsCommandList_ClearRenderTargetView(list, rtv, black, 1, &div);
+    if (view && g_p2Aim) {   // player 2 holds LT / L2: white cross at the centre of her half
+        float white[4] = { 1, 1, 1, 1 };
+        LONG cx = (LONG)(vp.TopLeftX + vp.Width * 0.5f), cy = (LONG)(vp.TopLeftY + vp.Height * 0.5f), s = compH / 90 + 4, t = compH / 540 + 1;
+        D3D12_RECT cross[2] = { { cx - s, cy - t, cx + s, cy + t }, { cx - t, cy - s, cx + t, cy + s } };
+        ID3D12GraphicsCommandList_ClearRenderTargetView(list, rtv, white, 2, cross);
+    }
 
     // 3. comp -> back buffer
     barrier(comp, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);

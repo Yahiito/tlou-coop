@@ -116,7 +116,7 @@ static void measure_joel_look(const uint8_t *cam) {
 static float g_p2Dist = 2.4f, g_p2Height = 1.30f, g_camPitchSpeed = 1.8f, g_p2InvertY = 0;
 static void p2cam_reset(void) { g_p2Yaw = atan2f(g_joelLook[0], g_joelLook[1]); g_p2Pitch = -0.18f; }
 static volatile LONG g_altFrames;        // every other frame rendered from the companion camera
-extern volatile LONG g_splitCompose, g_splitPhase, g_splitLive, g_splitLayout, g_splitD;
+extern volatile LONG g_splitCompose, g_splitPhase, g_splitLive, g_splitLayout, g_splitD, g_p2Aim;
 LONG split_presents(void);
 void split_relayout(void);
 static volatile LONG g_splitLat = 0;     // presents between camera setup and display (measured)
@@ -167,6 +167,9 @@ static void drive_buddy(void *npc);
 
 static int g_driveAfter = 1;
 static char g_throwRT[32] = "brick", g_throwRB[32] = "bottle";
+static char g_crouchDem[32] = "crouch";   // ini CrouchDemeanor: demeanor set by L3 (untested guess: crouch / sneak / stealth)
+// companion's own bag: RT and RB throws use it up (the game itself never runs out); BagMax in the .ini, 0 = unlimited
+static int g_bagMax = 5, g_bagRT = 5, g_bagRB = 5;
 static int camera_basis(float *fwd, float *right);
 static int pad2_get(XSTATE *out);
 static uint64_t sid64(const char *s);
@@ -218,6 +221,7 @@ static void suppress_buddy_ai(void *npc) {
 // Y / Triangle: give the companion back to her own follow AI (she walks to Joel the game's way,
 // water and scripted passages included) until player 2 touches the left stick again.
 static volatile int g_aiFollow;
+static LONGLONG g_aiFollowAt;   // when Triangle turned it on: the stick is ignored for a moment (a resting stick or drift cancelled it at once)
 static void restore_buddy_ai(void *npc) {
     void *en = *(void **)((uint8_t *)npc + 0x3110);
     if (en && npc == g_origFor) *(uint64_t *)((uint8_t *)en + 8) |= g_origBits;
@@ -226,7 +230,9 @@ static void ai_follow_tick(void *npc, int *keep) {
     XSTATE P; *keep = 1;
     if (!pad2_get(&P)) return;
     float x = P.Gamepad.sThumbLX / 32767.0f, y = P.Gamepad.sThumbLY / 32767.0f;
-    if (sqrtf(x * x + y * y) >= g_deadzone) { g_aiFollow = 0; *keep = 0; coop_log("AI follow off: player 2 took the stick back"); return; }
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    float need = g_deadzone > 0.5f ? g_deadzone : 0.5f;   // a clear push, not drift
+    if (t.QuadPart - g_aiFollowAt > g_qpf.QuadPart / 2 && sqrtf(x * x + y * y) >= need) { g_aiFollow = 0; *keep = 0; coop_log("AI follow off: player 2 took the stick back"); return; }
     restore_buddy_ai(npc);
 }
 
@@ -311,8 +317,31 @@ static void buddy_pickup_for_player(void *buddy) {   // game thread
 }
 #define RVA_NATIVE_THROW_AT_NPC 0x1529B08   // npc-buddy-request-throw-at-npc (npc, target npc, item, float 10..30, bool, bool)
 #define RVA_NATIVE_MELEE_TEST   0x152BD20   // npc-debug-only-buddy-melee-test (npc, target npc): sets the buddy melee target
+// enemy closest to player 2's camera direction (within 35 degrees and maxDist metres); NULL if none
+static NpcSeen *aimed_enemy(void *buddy, float maxDist) {
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    uint8_t bf = *(uint8_t *)((uint8_t *)buddy + 0x288);
+    const float *bp = (const float *)((uint8_t *)buddy + 0x1B0);
+    float fx = sinf(g_p2Yaw), fz = cosf(g_p2Yaw);   // world yaw = atan2(x, z)
+    NpcSeen *best = NULL; float bestCos = cosf(35.0f * 3.14159265f / 180.0f);
+    for (int i = 0; i < MAXNPC; i++) {
+        NpcSeen *e = &g_npcs[i];
+        if (!e->npc || e->npc == buddy || t.QuadPart - e->seen > g_qpf.QuadPart / 2) continue;
+        if (e->faction == bf || !e->sid) continue;
+        float dx = e->pos[0] - bp[0], dz = e->pos[2] - bp[2], d = sqrtf(dx * dx + dz * dz);
+        if (d < 0.5f || d > maxDist) continue;
+        float c = (dx * fx + dz * fz) / d;
+        if (c > bestCos && !npc_is_dead(e->npc)) { bestCos = c; best = e; }
+    }
+    return best;
+}
 static void buddy_throw(void *npc, const char *item) {
-    NpcSeen *en = nearest_enemy(npc, 25.0f);
+    int *bag = item == g_throwRT ? &g_bagRT : &g_bagRB;
+    if (g_bagMax > 0 && *bag <= 0) { coop_log("throw %s: bag empty", item); return; }
+    // LT / L2 held: throw where player 2's camera looks, else at the nearest enemy
+    XSTATE P; int aim = pad2_get(&P) && P.Gamepad.bLeftTrigger > 100;
+    NpcSeen *en = aim ? aimed_enemy(npc, 25.0f) : nearest_enemy(npc, 25.0f);
+    if (g_bagMax > 0 && en) { (*bag)--; coop_log("bag: %s %d left", item, *bag); }   // point throws do nothing out of combat: free
     if (en) {
         float dist = 20.0f; uint32_t distBits; memcpy(&distBits, &dist, 4);
         uint64_t argv[6] = { g_buddySid, en->sid, sid64(item), distBits, 0, 0 }, ret = 0;
@@ -335,12 +364,23 @@ static void buddy_actions(void *npc) {
     static WORD prevButtons; static BYTE prevRT;
     XSTATE P; if (!pad2_get(&P)) return;
     WORD b = P.Gamepad.wButtons; BYTE rt = P.Gamepad.bRightTrigger;
+    g_p2Aim = P.Gamepad.bLeftTrigger > 100;   // LT / L2: aim throws with the camera (cross drawn by the compositor)
     if (rt > 160 && prevRT <= 160) buddy_throw(npc, g_throwRT);
     if ((b & 0x0200) && !(prevButtons & 0x0200)) buddy_throw(npc, g_throwRB);   // RB / R1
     if ((b & 0x2000) && !(prevButtons & 0x2000)) buddy_pickup_for_player(npc);   // B / Circle: pick up nearby items for Joel
+    if ((b & 0x0040) && !(prevButtons & 0x0040)) {   // L3 (left stick click): crouch on/off via her demeanor
+        // npc-get-demeanor 0x1530EC4 (npc) / npc-set-demeanor 0x153F754 (npc, demeanor symbol)
+        static int crouched; static uint64_t before;
+        uint64_t ret = 0, argv[2] = { g_buddySid, 0 };
+        if (!crouched) { ((Native_t)(g_base + 0x1530EC4))(&before, 1, argv, NULL); argv[1] = sid64(g_crouchDem); }
+        else argv[1] = before ? before : sid64("ambient");
+        ((Native_t)(g_base + 0x153F754))(&ret, 2, argv, NULL);
+        crouched = !crouched;
+        coop_log("crouch %s (demeanor %s, previous %016llx) ret=%llu", crouched ? "ON" : "off", crouched ? g_crouchDem : "previous", (unsigned long long)before, (unsigned long long)ret);
+    }
     if ((b & 0x8000) && !(prevButtons & 0x8000)) {                              // Y / Triangle: her AI walks to Joel
         g_aiFollow = !g_aiFollow;
-        if (g_aiFollow) restore_buddy_ai(npc);
+        if (g_aiFollow) { LARGE_INTEGER t; QueryPerformanceCounter(&t); g_aiFollowAt = t.QuadPart; restore_buddy_ai(npc); }
         coop_log("AI follow %s (Triangle)", g_aiFollow ? "ON: she walks to Joel" : "off");
     }
     if ((b & 0x4000) && !(prevButtons & 0x4000)) {                              // X / Square: jump on the nearest enemy
@@ -865,21 +905,8 @@ static void drive_buddy(void *npc) {
         if (n <= 5 || n % 40 == 0) coop_log("move-to #%ld target=(%.1f %.1f %.1f) ret=%llu", n, ppos[0], ppos[1], ppos[2], mret);
         return;
     }
-    // stuck detection: the stick is pushed but she hardly moves (water, small obstacles the direct move refuses)
-    // -> use the game's path-finding for a moment, like her AI does
-    static LARGE_INTEGER lastCheck, autoPathUntil; static float lastPos[3];
-    const float *bp = (const float *)((uint8_t *)npc + 0x1B0);
-    if (!lastCheck.QuadPart || (now.QuadPart - lastCheck.QuadPart) > g_qpf.QuadPart * 3 / 2) {   // (re)start the window
-        lastCheck = now; memcpy(lastPos, bp, sizeof lastPos);
-    } else if ((now.QuadPart - lastCheck.QuadPart) * 1000 / g_qpf.QuadPart >= 600) {
-        float dx = bp[0] - lastPos[0], dz = bp[2] - lastPos[2];
-        if (dx * dx + dz * dz < 0.25f * 0.25f && now.QuadPart > autoPathUntil.QuadPart) {
-            autoPathUntil.QuadPart = now.QuadPart + g_qpf.QuadPart * 2;
-            coop_log("companion stuck: path mode for 2 s");
-        }
-        lastCheck = now; memcpy(lastPos, bp, sizeof lastPos);
-    }
-    if ((P.Gamepad.wButtons & 0x1000) || now.QuadPart < autoPathUntil.QuadPart) {   // A / Cross held or stuck: path mode
+    // (auto path mode on "stuck" removed: it took control away for 2 s again and again, and never got her through water)
+    if (P.Gamepad.wButtons & 0x1000) {   // A / Cross held: path mode
         static LARGE_INTEGER lastPath;
         if ((now.QuadPart - lastPath.QuadPart) * 1000 / g_qpf.QuadPart < 250) return;
         lastPath = now;
@@ -1128,6 +1155,8 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID r) {
     GetPrivateProfileStringA("Coop", "Buddies", g_buddyList, g_buddyList, sizeof g_buddyList, ini);
     GetPrivateProfileStringA("Coop", "ThrowRT", "brick", g_throwRT, sizeof g_throwRT, ini);
     GetPrivateProfileStringA("Coop", "ThrowRB", "bottle", g_throwRB, sizeof g_throwRB, ini);
+    GetPrivateProfileStringA("Coop", "CrouchDemeanor", "crouch", g_crouchDem, sizeof g_crouchDem, ini);
+    g_bagMax = GetPrivateProfileIntA("Coop", "BagMax", 5, ini); g_bagRT = g_bagRB = g_bagMax;
     g_buddySid = sid64(g_buddy);
 
     g_base = (uint8_t *)GetModuleHandleA(NULL);
