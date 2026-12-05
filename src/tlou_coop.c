@@ -176,6 +176,8 @@ static uint64_t sid64(const char *s);
 static char g_disableList[256] = "follow,explore,lead,wander,heel";
 static void *g_maskFor;          // buddy pointer the mask was built for
 static uint64_t g_disableMask;   // skill bits to clear on the buddy every frame
+static uint64_t g_actionMask;    // her combat skills (close range, buddy combat, throw): off, except for a moment after an X / RT / RB press
+static LONGLONG g_actionUntil;   // QPC time until which the action skills stay on
 
 static int name_matches_list(const char *name) {
     char lname[96]; int i = 0;
@@ -190,7 +192,7 @@ static int name_matches_list(const char *name) {
 // Build the set of the buddy's autonomous-movement skills (registry at npc+0x30F0: +8 -> array of skill
 // descriptors, name string at +0x70; npc-disable-skill accepts indices 0..0x39).
 static void build_disable_mask(void *npc) {
-    g_maskFor = npc; g_disableMask = 0;
+    g_maskFor = npc; g_disableMask = 0; g_actionMask = 0;
     void *reg = *(void **)((uint8_t *)npc + 0x30F0);
     if (!reg) return;
     void **arr = *(void ***)((uint8_t *)reg + 8);
@@ -201,11 +203,14 @@ static void build_disable_mask(void *npc) {
         const char *name = *(const char **)((uint8_t *)d + 0x70);
         if (!name) continue;
         int dis = name_matches_list(name);
+        char ln[96]; int k = 0; for (; name[k] && k < 95; k++) ln[k] = (char)tolower((unsigned char)name[k]); ln[k] = 0;
+        int act = !dis && (strstr(ln, "closerange") || strstr(ln, "buddycombat") || strstr(ln, "buddythrow"));
+        if (act) g_actionMask |= 1ull << i;
         if (dis) g_disableMask |= 1ull << i;
-        n += snprintf(line + n, sizeof line - n, " %d:%s%s", i, name, dis ? "*" : "");
+        n += snprintf(line + n, sizeof line - n, " %d:%s%s", i, name, dis ? "*" : act ? "+" : "");
         if (n > 1900) break;
     }
-    coop_log("buddy skills (* = disabled while coop is on):%s", line);
+    coop_log("buddy skills (* = disabled while coop is on, + = only right after X / RT / RB):%s", line);
 }
 
 // Follow/Explore/Lead bits that were on before coop cleared them (put back for the AI follow mode)
@@ -213,10 +218,12 @@ static void *g_origFor; static uint64_t g_origBits;
 static void suppress_buddy_ai(void *npc) {
     if (npc != g_maskFor) build_disable_mask(npc);
     void *en = *(void **)((uint8_t *)npc + 0x3110);
-    if (!en || !g_disableMask) return;
+    if (!en || !(g_disableMask | g_actionMask)) return;
     uint64_t *bits = (uint64_t *)((uint8_t *)en + 8);
     if (npc != g_origFor) { g_origFor = npc; g_origBits = *bits & g_disableMask; if (!g_origBits) g_origBits = g_disableMask; }
-    *bits &= ~g_disableMask;
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    if (t.QuadPart < g_actionUntil) *bits = (*bits & ~g_disableMask) | g_actionMask;   // she may fight / throw now
+    else *bits &= ~(g_disableMask | g_actionMask);
 }
 // Y / Triangle: give the companion back to her own follow AI (she walks to Joel the game's way,
 // water and scripted passages included) until player 2 touches the left stick again.
@@ -336,6 +343,7 @@ static NpcSeen *aimed_enemy(void *buddy, float maxDist) {
     return best;
 }
 static void buddy_throw(void *npc, const char *item) {
+    { LARGE_INTEGER t; QueryPerformanceCounter(&t); g_actionUntil = t.QuadPart + g_qpf.QuadPart * 4; }   // her throw skill runs it
     int *bag = item == g_throwRT ? &g_bagRT : &g_bagRB;
     if (g_bagMax > 0 && *bag <= 0) { coop_log("throw %s: bag empty", item); return; }
     // LT / L2 held: throw where player 2's camera looks, else at the nearest enemy
@@ -384,6 +392,7 @@ static void buddy_actions(void *npc) {
         coop_log("AI follow %s (Triangle)", g_aiFollow ? "ON: she walks to Joel" : "off");
     }
     if ((b & 0x4000) && !(prevButtons & 0x4000)) {                              // X / Square: jump on the nearest enemy
+        { LARGE_INTEGER t; QueryPerformanceCounter(&t); g_actionUntil = t.QuadPart + g_qpf.QuadPart * 4; }   // her melee skills run it
         NpcSeen *en = nearest_enemy(npc, 6.0f);
         if (en) {
             uint64_t argv[2] = { g_buddySid, en->sid }, ret = 0;
